@@ -63,6 +63,21 @@ def all_ok(rules):
 
 
 # ================================================================ 機器の状態
+# ファームの標準の放電カーブ (Power.h の OCV_ARRAY)。100%, 90%, … 0% の電圧
+OCV = (4.19, 4.05, 3.99, 3.89, 3.80, 3.72, 3.63, 3.53, 3.42, 3.30, 3.10)
+
+
+def volt_pct(v):
+    if not v or v < OCV[-1] - 0.5:                            # 電池なし・測れていない
+        return None
+    if v >= OCV[0]:
+        return 100
+    for i in range(1, len(OCV)):
+        if v >= OCV[i]:
+            return int(10 * (10 - i + (v - OCV[i]) / (OCV[i - 1] - OCV[i])) + 0.01)
+    return 0
+
+
 class Device:
     def __init__(self, store=None):
         self.lock = threading.RLock()
@@ -237,6 +252,10 @@ class Device:
             n["hops"] = d[9]
         if 6 in d:
             self._metrics(num, P.parse(d[6]), now if num == self.my else n["heard"], live=False)
+
+    def charge_est(self):
+        """USB 給電中はファームが%の代わりに 101 を返すので、電圧から見積もる。充電中は電圧が上がり、多めに出る"""
+        return volt_pct(self.volt) if self.level is not None and self.level > 100 else None
 
     def _metrics(self, num, m, at, live=True):
         n = self.nodes.setdefault(num, {})

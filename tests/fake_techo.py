@@ -39,7 +39,7 @@ class FakeTEcho(threading.Thread):
                 P.enc(8, snr, "f") + P.enc(9, hop[1]) + P.enc(12, rssi) + P.enc(15, hop[0]))
 
     def metrics(self):
-        return (P.enc(1, self.level) + P.enc(2, 4.21 if self.level > 100 else 3.96, "f") + P.enc(3, 2.4, "f") + P.enc(4, 0.3, "f") +
+        return (P.enc(1, self.level) + P.enc(2, 3.54 if self.level > 100 else 3.96, "f") + P.enc(3, 2.4, "f") + P.enc(4, 0.3, "f") +
                 P.enc(5, self.up))
 
     def telemetry(self):

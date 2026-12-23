@@ -20,7 +20,7 @@ import he_link as L
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -475,7 +475,7 @@ class LinkView(View):
             d.polygon(hexpts(12, y + 8, 5), fill=ACC if cur else None, outline=ACC if cur else NA)
             a.fit(d, (24, y + 1), name, 110, a.f12, FG)
             a.fit(d, (140, y + 2), desc, LCD_W - 146, a.f10, SUB)
-        a.fit(d, (6, Y1 - 15), "USB 給電中は電池の%が出ないことがあります。BLE なら出ます", LCD_W - 12, a.f10, FAINT)
+        a.fit(d, (6, Y1 - 15), "USB 給電中の電池は電圧からの目安。抜いて BLE なら正確", LCD_W - 12, a.f10, FAINT)
 
 
 VIEWS = {"status": StatusView, "inbox": InboxView, "send": SendView, "nodes": NodesView, "check": CheckView, "link": LinkView}
@@ -541,7 +541,8 @@ class App:
         if not lv:
             t, c = "—", NA
         elif usb:
-            t, c = "給電中", CYAN
+            est = v.charge_est()
+            t, c = "給電中" if est is None else f"約{est}%", CYAN
         else:
             t, c = f"{lv}%", BAD if lv <= 20 else WARN if lv <= 35 else FG
         if not live:
@@ -549,11 +550,11 @@ class App:
         d.rounded_rectangle((x, y + 4, x + 30, y + 19), 3, outline=c)
         d.rectangle((x + 31, y + 9, x + 32, y + 14), fill=c)
         if lv:
-            d.rectangle((x + 3, y + 7, x + 3 + int(24 * min(lv, 100) / 100), y + 16), fill=c)
+            d.rectangle((x + 3, y + 7, x + 3 + int(24 * (est if usb and est is not None else min(lv, 100)) / 100), y + 16), fill=c)
         d.text((x + 38, y - 1 if not usb else y + 2), t, fill=c, font=self.f16b if usb else self.f22b)
         sub = f"{v.volt:.2f}V" if v.volt else ""
         if usb:
-            sub += "  残量は充電後に"
+            sub += "  給電中" if est is not None else "  残量は充電後に"
         elif live and len(v.batt) > 1:
             sub += self.trend()
         d.text((x, y + 21), sub, fill=SUB if live else NA, font=self.f10)
@@ -658,7 +659,8 @@ class App:
             st, word, _ = self.dev.state()
             lv = self.dev.level
             if lv and st in ("ok", "wait"):
-                t = "給電" if lv > 100 else f"{lv}%"
+                est = self.dev.charge_est()
+                t = f"{lv}%" if lv <= 100 else "給電" if est is None else f"給電 約{est}%"
                 right -= self.f10.getlength(t)
                 d.text((right, 3), t, fill=BAD if lv <= 20 else SUB, font=self.f10)
                 right -= 5
