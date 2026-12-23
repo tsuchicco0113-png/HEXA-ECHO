@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.5.3"
+VERSION = "0.6.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -140,7 +140,7 @@ class StatusView(View):
         d.rounded_rectangle((4, Y0, 156, Y0 + 40), 6, fill=(16, 19, 27), outline=col)
         a.pulse(d, 20, Y0 + 20, st)
         d.text((36, Y0 + 3), word, fill=col, font=a.f16b)
-        d.text((36, Y0 + 23), f"{len(v.nodes)}台ぶん 読込" if st == "load" and v.nodes else f"応答 {ago(age)}" if age is not None else v.link_msg[:12], fill=SUB, font=a.f10)
+        d.text((36, Y0 + 23), "設定を読んでいます" if st == "load" and v.link == "接続" else f"応答 {ago(age)}" if age is not None else v.link_msg[:12], fill=SUB, font=a.f10)
         d.rounded_rectangle((162, Y0, LCD_W - 5, Y0 + 40), 6, fill=(16, 19, 27), outline=(34, 40, 52))
         a.battery(d, 170, Y0 + 5, wide=True)
         lo, s, nz = v.lora, v.stats, v.noise()
@@ -945,7 +945,7 @@ class App:
         d.rounded_rectangle((x0, TOP_H + 3, x1, LCD_H - BOT_H - 3), 6, fill=(16, 19, 27), outline=c if st == "dead" else (34, 40, 52))
         self.pulse(d, x0 + 14, TOP_H + 18, st)
         d.text((x0 + 28, TOP_H + 5), word, fill=c, font=self.f16b)
-        self.fit(d, (x0 + 8, TOP_H + 27), f"{len(v.nodes)}台ぶん 読込" if st == "load" and v.nodes else f"応答 {ago(age)}" if age is not None else v.link_msg, x1 - x0 - 14, self.f10, SUB)
+        self.fit(d, (x0 + 8, TOP_H + 27), "設定を読んでいます" if st == "load" and v.link == "接続" else f"応答 {ago(age)}" if age is not None else v.link_msg, x1 - x0 - 14, self.f10, SUB)
         self.battery(d, x0 + 8, TOP_H + 41)
         gx0, gx1, gy0, gy1 = x0 + 7, x1 - 7, TOP_H + 80, TOP_H + 112
         d.rectangle((gx0, gy0, gx1, gy1), outline=(34, 40, 52), fill=(12, 14, 20))

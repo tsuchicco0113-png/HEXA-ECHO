@@ -146,6 +146,9 @@ class Deframer:
 
 
 # ---------------------------------------------------------------- ToRadio
+ONLY_CONFIG, ONLY_NODES = 69420, 69421                # この番号で頼むと、設定だけ / ノード一覧だけを送ってくる
+
+
 def want_config(nonce):
     return enc(3, nonce)
 

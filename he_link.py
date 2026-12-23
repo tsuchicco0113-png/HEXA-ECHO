@@ -25,6 +25,8 @@ SEND_GAP = 5                       # 続けて送る時の最短の間隔
 MAX_TEXT = 200                     # 1通の上限 (バイト)。Field Lab と同じ
 MSG_KEEP = 300
 STATS_SEC = 30                     # 雑音と送受信数を聞く間隔 (放っておくと T-Echo は15分おきにしか知らせない)
+RESUME_SEC = 1800                  # 同じ機器にこの時間内につなぎ直したら、覚えているノード一覧を使い続ける
+NODES_SEC = 1800                   # Bluetooth でノード一覧を読み直す間隔
 ASK_SEC = 15                       # 設定を読んでいる途中で、これだけ何も届かなければ聞き直す
 WRITE_SEC = 20                     # Bluetooth の書き込み1回の待ち時間
 OFF_SEC = 40                       # 電源を切る指示から、これだけ待っても返事が続けば失敗とみなす
@@ -121,8 +123,14 @@ class Device:
         self.reset()
         self.load()
 
+    def resume(self):
+        """同じ機器へのつなぎ直し。設定は読み直すまで信じない (送信の判定に使うため)。ノード・位置・稼働時間は残す"""
+        self.hw = self.fw = self.lora = None
+        self.ready = False
+
     def reset(self):
         self.my = None
+        self.nodes_at = 0.0                               # ノード一覧を最後まで読み終えた時刻
         self.hw = self.fw = self.lora = None
         self.signed = False
         self.ready = False
@@ -239,7 +247,9 @@ class Device:
                         fn(P.parse(fr[num]), now)
                     except (ValueError, TypeError, AttributeError, KeyError, struct.error):
                         pass                          # 1件壊れていても続ける (番号は合うが型が違う物も含む)
-            if 7 in fr:
+            if fr.get(7) == P.ONLY_NODES:
+                self.nodes_at = now
+            elif 7 in fr:
                 if not self.ready:
                     self.log("ok", f"設定を読みました ({self.fw or '版不明'})")
                 self.ready = True
@@ -581,7 +591,7 @@ class BleLink:
             except Exception as e:
                 why = why or e
                 if how is str:
-                    raise OSError(errno.EHOSTUNREACH, f"見つかりません。スマホが接続中か、離れています ({type(why).__name__})") from e
+                    raise OSError(errno.EHOSTUNREACH, f"つながりません。電波が弱いか、スマホが接続中です ({type(why).__name__})") from e
         self.err = None                                        # 1回目の失敗で付いた「切れました」を消す
         await self.client.start_notify(BLE_NUM, lambda *_: self._later())
 
@@ -626,6 +636,15 @@ class BleLink:
                 self._run(self.client.disconnect(), 5)
         except Exception:
             pass
+
+        async def finish():
+            for t in list(self.tasks):
+                t.cancel()
+            await self.aio.gather(*self.tasks, return_exceptions=True)
+        try:
+            self._run(finish(), 3)
+        except Exception:
+            pass
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
@@ -652,6 +671,7 @@ class Manager(threading.Thread):
         self.kick = threading.Event()
         self.lnk = None
         self.why = ""                                    # 前回切れた理由
+        self.last = (None, 0.0)                          # 最後につながっていた機器と、その時刻
 
     def retarget(self, kind, addr):
         self.target, self.why = (kind, addr), ""
@@ -707,8 +727,12 @@ class Manager(threading.Thread):
 
     def _session(self, name):
         d = self.dev
+        ble = self.lnk.kind == "BLE"
         with d.lock:
-            d.reset()
+            if ble and d.my and self.last[0] == name and time.time() - self.last[1] < RESUME_SEC:
+                d.resume()
+            else:
+                d.reset()
             d.link, d.link_name, d.link_msg = "接続", f"{self.lnk.kind} {name}", ""
             d.last_seen, d.off_req, d.powered_off = 0.0, 0.0, False
             d.log("ok", f"接続: {d.link_name}")
@@ -718,11 +742,20 @@ class Manager(threading.Thread):
         next_beat += HEARTBEAT_SEC
         beat = 0
         next_stats = opened + STATS_SEC
-        self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
+        # Bluetooth は遅く、途切れやすい。先に設定だけ読んで使えるようにし、ノード一覧は後から読む
+        want = (lambda: P.want_config(P.ONLY_CONFIG if ble else random.randint(1, 0x7FFFFFFF)))
+        if ble:
+            self.lnk.write(P.heartbeat(random.randint(0, 999)))        # 直前と同じ書き込みは捨てられるので、間に別の物をはさむ
+        self.lnk.write(want())
+        next_nodes = 0.0
         while not self.stop_ev.is_set() and not self.kick.is_set():
             for b in self.lnk.read(0.1):
                 d.handle(b)
             now = time.time()
+            self.last = (name, now)
+            if ble and d.ready and now >= next_nodes and now - d.nodes_at > NODES_SEC:
+                next_nodes = now + 120
+                self.lnk.write(P.want_config(P.ONLY_NODES))
             while not self.out.empty():
                 at, payload = self.out.get_nowait()
                 if at > now:
@@ -741,7 +774,9 @@ class Manager(threading.Thread):
                 d.log("bad", "電源が切れていません")
             if not d.ready and now - max(asked, d.last_seen) > ASK_SEC:      # 届いている途中では聞き直さない (最初からになる)
                 asked = now
-                self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
+                if ble:
+                    self.lnk.write(P.heartbeat(random.randint(0, 999)))
+                self.lnk.write(want())
             if self.target[0] == "auto" and not d.last_seen and now - opened > 20:
                 raise OSError(errno.ENODEV, "返事がありません (Meshtastic ではない?)")
 
@@ -793,7 +828,7 @@ class Manager(threading.Thread):
             if d.state()[0] != "ok" or not d.lora or not d.my:
                 return f"{d.who} の設定を読めていません"
             self.out.put((0, P.admin_set_lora(d.my, d.lora.changed(**kw), random.randint(1, 0xFFFFFFFE))))
-            self.out.put((time.time() + 4, P.want_config(random.randint(1, 0x7FFFFFFF))))   # 再起動しない時も読み直す
+            self.out.put((time.time() + 4, P.want_config(P.ONLY_CONFIG if self.lnk and self.lnk.kind == "BLE" else random.randint(1, 0x7FFFFFFF))))   # 再起動しない時も読み直す
             d.log("warn", what)
         return None
 
