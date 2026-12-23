@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -1207,6 +1207,45 @@ class App:
                     return
 
 
+def others(proc="/proc"):
+    """裏に残っている、ほかの HEXA ECHO の番号"""
+    out = []
+    for p in os.listdir(proc):
+        if p.isdigit() and int(p) != os.getpid():
+            try:
+                arg = open(f"{proc}/{p}/cmdline", "rb").read().decode("utf-8", "replace").split("\0")
+            except OSError:
+                continue
+            if "python" in os.path.basename(arg[0]) and any(os.path.basename(x) == "hexaecho.py" for x in arg[1:3]) and "--probe" not in arg:
+                out.append(int(p))
+    return out
+
+
+def take_over(wait=6):
+    """2つ動くと1台の機器を取り合い、互いに切り合う。先にいる方を終わらせてから始める。だめなら False"""
+    old = others()
+    if not old:
+        return True
+    print(f"{time.strftime('%F %T')} 前の HEXA ECHO を終わらせます: {old}", flush=True)
+    for sig, sec in ((signal.SIGTERM, wait), (signal.SIGKILL, 2)):
+        for p in old:
+            try:
+                os.kill(p, signal.SIGCONT)
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                print(f"終わらせられません。sudo kill {p} を試してください", flush=True)
+                return False
+        end = time.time() + sec
+        while time.time() < end:
+            if not set(others()) & set(old):
+                time.sleep(1)                                  # 前の方の後始末 (ランチャーの再開) が済んでから
+                return True
+            time.sleep(0.1)
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="HEXA ECHO")
     ap.add_argument("--probe", action="store_true", help="準備の確認だけ")
@@ -1231,6 +1270,8 @@ def main():
             print("HEXA CLIP: つながりません (無くても使えます)")
         print("フォント:", find_font(12)[1])
         return 0
+    if not take_over():
+        return 1
     ln = load_json(CFG + "/link.json", {})
     target = (("usb", a.port) if a.port else ("ble", a.ble) if a.ble else
               (ln["kind"], ln.get("addr")) if ln.get("kind") in ("auto", "usb", "ble") else ("auto", None))

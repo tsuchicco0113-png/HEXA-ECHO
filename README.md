@@ -1,4 +1,4 @@
-# HEXA ECHO v0.5.2
+# HEXA ECHO v0.5.3
 
 CardputerZero から LILYGO **T-Echo** (Meshtastic) を見張り、文を読み書きするアプリ。P1 (SenseCAP Solar Node) と Unit C6L にもつなげる。強調色はライム。
 
@@ -171,6 +171,7 @@ bluetoothctl
 
 ## 困った時
 - 画面が戻らない: `sudo pkill -CONT -f APPLaunch`
+- 二重に開くと1台の機器を取り合って切れ続けるので、開いた時に前の HEXA ECHO が残っていたら終わらせる
 - Bluetooth で最初の読み込みは、知っているノードが多い機器だと1分ほどかかる。「◯台ぶん 読込」が増えていれば進んでいる
 - ログ (切れた理由も残る): `~/.local/share/hexaecho/app.log`、文の保存先: 同じ場所の `messages.json`
 - T-Echo が見つからない: USB が Host か、ケーブルがデータ対応かを確認。`ls /dev/ttyACM*`

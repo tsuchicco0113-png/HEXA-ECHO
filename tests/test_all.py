@@ -438,6 +438,19 @@ os.makedirs(tmp + "/bin"); open(tmp + "/bin/bluetoothctl", "w").write("#!/bin/sh
 os.chmod(tmp + "/bin/bluetoothctl", 0o755); os.environ["PATH"] = tmp + "/bin:" + os.environ["PATH"]
 t("Meshtastic らしい物だけ拾う", L.ble_paired() == [("F7:C7:40:AC:B7:98", "GMCP_b798")], L.ble_paired())
 
+# 二重起動
+import subprocess  # noqa: E402
+os.makedirs(tmp + "/dup")
+open(tmp + "/dup/hexaecho.py", "w").write("import signal,sys,time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0) if len(sys.argv) < 2 else None)\nprint(1, flush=True)\ntime.sleep(60)\ntime.sleep(60)\n")
+b0 = H.others()
+ps = [subprocess.Popen([sys.executable, tmp + "/dup/hexaecho.py"] + x, stdout=subprocess.PIPE) for x in ([], ["stubborn"])]
+[p.stdout.readline() for p in ps]
+t("裏に残った物を見つける", sorted(set(H.others()) - set(b0)) == sorted(p.pid for p in ps), H.others())
+import threading  # noqa: E402
+[threading.Thread(target=p.wait, daemon=True).start() for p in ps]
+t("終わらせてから始める", b0 == [] and H.take_over(1) and all(p.poll() is not None for p in ps), [p.poll() for p in ps])
+t("いなければ何もしない", H.take_over())
+
 # 描くのにかかる時間
 t0 = time.time()
 for _ in range(40):
