@@ -168,6 +168,37 @@ def packet(to, port, payload, pid, channel=0, want_ack=False, want_response=Fals
     return enc(1, p)
 
 
+PORT_TRACE = 70
+UNKNOWN_SNR = -128                                    # 中継した機器が強さを書かなかった
+
+
+def repeated(buf, num, size=0):
+    """繰り返しの項目。詰めて送られても、1つずつ送られても読む。size: 0=varint, 4=fixed32"""
+    out = []
+    for k, wt, val in fields(buf):
+        if k != num:
+            continue
+        if wt != 2:
+            out.append(val)
+        elif size:
+            out += [int.from_bytes(val[i:i + size], "little") for i in range(0, len(val) - size + 1, size)]
+        else:
+            v = s = 0
+            for b in val:
+                v |= (b & 0x7F) << s
+                s += 7
+                if not b & 0x80:
+                    out.append(v)
+                    v = s = 0
+    return out
+
+
+def route(body):
+    """RouteDiscovery → (行きの中継, 行きの SNR, 帰りの中継, 帰りの SNR)。SNR は dB、分からない所は None"""
+    snr = (lambda k: [None if i32(x) == UNKNOWN_SNR else i32(x) / 4 for x in repeated(body, k)])
+    return repeated(body, 1, 4), snr(2), repeated(body, 3, 4), snr(4)
+
+
 def admin_set_lora(my_node, lora_raw, pid):
     return packet(my_node, PORT_ADMIN, enc(34, enc(6, lora_raw)), pid)
 

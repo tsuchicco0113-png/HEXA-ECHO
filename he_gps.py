@@ -78,6 +78,15 @@ class Track:
                                          1 if hops == 0 else 0, "", f"{me[0]:.7f}", f"{me[1]:.7f}", "位置", 32, rssi,
                                          "" if snr is None else f"{snr:.2f}", sf or "", margin, dist, int(age)], spot)
 
+    def trace(self, now, num, name, tr):
+        """経路を調べた結果。行きと帰りの強さを、その時いた場所と一緒に"""
+        me, sf, sb = tr.get("me"), tr["sf"], tr["sb"]
+        show = (lambda x: "/".join("?" if v is None else f"{v:.2f}" for v in x))
+        self._write("trace", ["ts", "time", "node", "name", "ok", "hops_to", "snr_to", "hops_back", "snr_back", "ms", "lat", "lon", "dist"],
+                    [int(now * 1000), time.strftime("%H:%M:%S", time.localtime(now)), f"!{num:08x}", name, 1 if tr["state"] == "ok" else 0,
+                     len(tr["fwd"]), show(sf), len(tr["back"]), show(sb), tr.get("ms") or "",
+                     f"{me[0]:.7f}" if me else "", f"{me[1]:.7f}" if me else "", f"{tr['dist']:.1f}" if tr.get("dist") is not None else ""])
+
     def tx(self, now, text, me, age):
         """テスト送信をした場所。相手側の画面の RSSI と番号で突き合わせる"""
         self._write("tx", ["ts", "time", "text", "lat", "lon", "pos_age"],

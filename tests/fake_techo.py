@@ -111,9 +111,16 @@ class FakeTEcho(threading.Thread):
             self.lora = cfg[6]
             return
         self.tx(11, P.enc(2, 15) + P.enc(3, 16) + P.enc(4, p[6]))
+        if data[1] == P.PORT_TRACE:
+            assert data.get(3) == 1 and p[2] not in (P.BROADCAST, self.me)
+            if self.route is not None:
+                self.pkt(p[2], P.PORT_TRACE, self.route, req=p[6], to=self.me)
+            return
         if data[1] == P.PORT_TEXT:
             time.sleep(0.2)
             self.pkt(P1 if self.relay else ME, P.PORT_ROUTING, P.enc(3, 0 if self.relay else 5), req=p[6], to=ME)
+
+    route = None
 
     def unplug(self):
         self.alive = False

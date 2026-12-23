@@ -472,6 +472,40 @@ th("並び替え", o_ == [[0x99, F.P1, F.C6L], [F.C6L, F.P1, 0x99], [F.P1, F.C6L
 press("7"); app.view.pick = F.P1; snap("gps_big"); press("ENTER"); th("大きい文字を戻す", not app.big); press("ESC")
 dev.lora = P.Lora(F.lora(slot=0, dbm=10)); press("5"); snap("check_lamp"); press("ESC"); dev.lora = P.Lora(F.lora()); dev.spots.d = {}
 
+# ---- 経路を調べる
+import struct  # noqa: E402
+packed = (lambda num, xs: P.enc(num, b"".join(P.varint(x & 0xFFFFFFFFFFFFFFFF) for x in xs)))
+ids = (lambda num, xs: P.enc(num, b"".join(struct.pack("<I", x) for x in xs)))
+t("経路の読み取り", P.route(ids(1, [F.C6L, 0xFFFFFFFF]) + packed(2, [12, -30, -128]) + packed(4, [-30])) == ([F.C6L, 0xFFFFFFFF], [3.0, -7.5, None], [], [-7.5]))
+t("詰めない並びも読む", P.repeated(P.enc(2, 12) + P.enc(2, 8), 2) == [12, 8])
+dev.traces.clear(); dev.last_send = dev.last_trace = 0; dev.nodes[F.P1]["ch"] = 1
+dev.spots.d = {F.P1: (35.6838, 139.7705)}; dev.track.folder, dev.track.on, dev.track.count = tmp + "/track2", True, 0
+app.sort = 2; press("4"); app.view.pick = F.P1; press("ENTER"); t("NODES から開く", type(app.view) is H.TraceView and app.view.num == F.P1); snap("trace_empty")
+got = len(cur[0].got); Keys.q = [("ACT", "ESC")]; press("ENTER"); time.sleep(0.3)
+t("やめたら電波を出さない", len(cur[0].got) == got and not dev.traces)
+cur[0].route = packed(2, [12]) + packed(4, [-30])
+Keys.q = [("ACT", "ENTER")]; press("ENTER"); until(lambda: dev.traces and dev.traces[-1]["state"] == "ok")
+g_, tr_ = cur[0].got[-1], dev.traces[-1]
+t("1台あてに1回だけ頼む", len(cur[0].got) == got + 1 and g_[0] == 70 and g_[2] == 1 and g_[3][2] == F.P1, g_)
+t("行きと帰りの強さ", tr_["sf"] == [3.0] and tr_["sb"] == [-7.5] and dev.snr_left(-7.5) == 5.0 and 410 < tr_["dist"] < 430, tr_)
+app.toast = ("", 0); press("ENTER"); t("30秒に1回まで", "秒あけて" in app.toast[0] and len(dev.traces) == 1, app.toast)
+app.toast = ("", 0); dev.nodes[F.P1]["short"] = "GMCP"; snap("trace_direct")
+dev.last_send = dev.last_trace = 0; dev.traces[-1]["t"] -= 40
+cur[0].route = ids(1, [F.C6L]) + packed(2, [26, -40]) + ids(3, [F.C6L]) + packed(4, [-41, 20])
+press("ENTER"); until(lambda: len(dev.traces) == 2 and dev.traces[-1]["state"] == "ok")
+t("中継あり・2回目は聞かない", dev.traces[-1]["fwd"] == [F.C6L] and dev.traces[-1]["back"] == [F.C6L]); snap("trace_relay")
+dev.last_send = dev.last_trace = 0; cur[0].route = None; press("ENTER"); until(lambda: len(cur[0].got) == got + 3); snap("trace_wait")
+dev.last_send = dev.last_trace = 0; t("返事を待つ間は次を出さない", "待って" in mgr.trace(F.P1))
+cur[0].pkt(F.C6L, P.PORT_TRACE, packed(2, [4]), req=dev.traces[-1]["id"]); time.sleep(0.2)
+t("別の相手からの返事は数えない", dev.traces[-1]["state"] == "wait")
+dev.trace_tick(time.time() + 61); t("時間切れ", dev.traces[-1]["state"] == "ng"); snap("trace_none"); dev.traces[-1]["state"] = "wait"
+cur[0].pkt(ME_ := cur[0].me, P.PORT_ROUTING, P.enc(3, 5), req=dev.traces[-1]["id"]); t("届かなかった知らせ", until(lambda: dev.traces[-1]["why"].startswith("相手に")))
+rows = open(tmp + "/track2/" + [f for f in os.listdir(tmp + "/track2") if f.endswith("_trace.csv")][0], encoding="utf-8").read().splitlines()
+t("記録に残る", rows[1].split(",")[4:9] == ["1", "0", "3.00", "0", "-7.50"] and rows[2].split(",")[6] == "6.50/-10.00", rows)
+press("ESC"); t("元の画面に戻る", type(app.view) is H.NodesView); press("ESC")
+dev.lora = P.Lora(F.lora(tx=False)); dev.last_send = dev.last_trace = 0; t("送信オフでは調べない", mgr.trace(F.P1) is not None and len(dev.traces) == 3); dev.lora = P.Lora(F.lora())
+press("7", "r"); t("GPS からも開く", type(app.view) is H.TraceView); press("ESC", "ESC"); dev.track.on = False; dev.spots.d = {}; app.sort = 0
+
 # 二重起動
 import subprocess  # noqa: E402
 os.makedirs(tmp + "/dup")

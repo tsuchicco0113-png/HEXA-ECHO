@@ -21,6 +21,7 @@ import he_proto as P
 
 HEARTBEAT_SEC = 10                 # この間隔で声をかける。生きていれば queueStatus が返る
 ALIVE_SEC, WAIT_SEC = 25, 60       # 最後の応答からの秒数: 動作中 / 応答待ち / それ以上は応答なし
+TRACE_GAP, TRACE_WAIT = 31, 60      # 経路を調べる間隔 (機器側が30秒に1回に制限) と、返事を待つ長さ
 SEND_GAP = 5                       # 続けて送る時の最短の間隔
 MAX_TEXT = 200                     # 1通の上限 (バイト)。Field Lab と同じ
 MSG_KEEP = 300
@@ -117,7 +118,8 @@ class Device:
         self.last_seen = 0.0
         self.last_rf = 0.0
         self.reboots = 0
-        self.last_send = 0.0
+        self.last_send = self.last_trace = 0.0
+        self.traces = collections.deque(maxlen=60)       # 経路を調べた結果。画面用で保存しない
         self.alarm = ""
         self.off_req = 0.0                                # 電源を切る指示を出した時刻
         self.powered_off = False
@@ -303,6 +305,7 @@ class Device:
         if 2 in d:
             self._user(num, P.parse(d[2]))
         n["heard"] = max(d.get(5, 0), n.get("heard", 0))
+        n["ch"] = d.get(7, 0)
         if 3 in d:
             self._position(num, P.parse(d[3]), now, live=False)
         if 4 in d:
@@ -365,6 +368,23 @@ class Device:
             return self.spots.d[num], 0, True
         p = self.nodes.get(num, {}).get("pos")
         return (p["pos"], p["err"], False) if p else None
+
+    def _trace_end(self, tr, state, now):
+        tr["state"], tr["ms"] = state, int((now - tr["t"]) * 1000)
+        self.track.trace(now, tr["to"], self.name(tr["to"]), tr)
+
+    def trace_tick(self, now=None):
+        """返事が来ないまま時間切れになった物を閉じる"""
+        now = now or time.time()
+        with self.lock:
+            for tr in self.traces:
+                if tr["state"] == "wait" and now - tr["t"] > TRACE_WAIT:
+                    tr["why"] = "返事がありません"
+                    self._trace_end(tr, "ng", now)
+
+    def snr_left(self, snr):
+        """受信できる限界までの余裕 (dB)"""
+        return None if snr is None or not self.lora or not self.lora.sf else snr + 7.5 + 2.5 * (self.lora.sf - 7)
 
     def charge_est(self):
         """USB 給電中はファームが%の代わりに 101 を返すので、電圧から見積もる。充電中は電圧が上がり、多めに出る"""
@@ -458,6 +478,16 @@ class Device:
                               "dropped": s.get(14, 0), "noise": P.i32(s.get(15, 0))}
                 if self.stats["noise"]:
                     self.noises.append((now, self.stats["noise"]))
+        elif port == P.PORT_TRACE and 6 in data:
+            tr = next((x for x in self.traces if x["id"] == data[6] and x["to"] == src), None)
+            if tr and tr["state"] != "ok":
+                tr["fwd"], tr["sf"], tr["back"], tr["sb"] = P.route(body)
+                self._trace_end(tr, "ok", now)
+        elif port == P.PORT_ROUTING and 6 in data and any(x["id"] == data[6] for x in self.traces):
+            tr, err = next(x for x in self.traces if x["id"] == data[6]), P.parse(body).get(3, 0)
+            if err and tr["state"] == "wait":
+                tr["why"] = "相手に届きませんでした" if err == 5 else P.ROUTING_ERR.get(err, f"エラー{err}")
+                self._trace_end(tr, "ng", now)
         elif port == P.PORT_ROUTING and 6 in data:
             m = self._sent(data[6])
             if m and m["state"] in ("sending", "queued"):
@@ -813,6 +843,28 @@ class Manager(threading.Thread):
             d.rev += 1
             d.save()
             self.out.put((0, P.packet(P.BROADCAST, P.PORT_TEXT, raw, pid, ch, want_ack=want_ack, hop_limit=d.lora.hop_limit)))
+        return None
+
+    def trace(self, num):
+        """相手までの経路と、行き帰りの強さを調べる。電波を出す。できない時は理由を返す"""
+        d = self.dev
+        with d.lock:
+            why = d.tx_block()
+            if why:
+                return why
+            now = time.time()
+            if any(x["state"] == "wait" for x in d.traces):
+                return "前の返事を待っています"
+            if now - d.last_trace < TRACE_GAP:
+                return f"あと{TRACE_GAP - (now - d.last_trace):.0f}秒あけてください (機器の制限)"
+            if now - d.last_send < SEND_GAP:
+                return "少し間をあけてください"
+            d.last_send = d.last_trace = now
+            pid, me, sp = random.randint(1, 0xFFFFFFFE), d.here(now), d.spot(num)
+            d.traces.append({"t": now, "id": pid, "to": num, "state": "wait", "why": "", "fwd": [], "sf": [], "back": [], "sb": [],
+                             "me": me[0] if me else None, "dist": G.distance(me[0], sp[0]) if me and sp else None})
+            self.out.put((0, P.packet(num, P.PORT_TRACE, b"", pid, d.nodes.get(num, {}).get("ch", 0), want_response=True,
+                                      hop_limit=d.lora.hop_limit)))
         return None
 
     def power_off(self):

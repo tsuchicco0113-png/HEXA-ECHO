@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -585,12 +585,15 @@ class SendView(View):
 
 
 class NodesView(View):
-    help = "↑↓:送る  S:並び替え (新しい/強い/近い)  ESC:戻る"
+    help = "↑↓:選ぶ ENTER:経路を調べる S:並び替え ESC:戻る"
     SORTS = ("新しい順", "強い順", "近い順")
 
     def __init__(self, app):
         super().__init__(app)
-        self.top = 0
+        self.pick = None                                         # 選んでいる相手。並びが変わってもずれないように番号で持つ
+
+    def index(self, it):
+        return next((i for i, x in enumerate(it) if x[0] == self.pick), 0)
 
     def far(self, num):
         """相手までの距離 (m)。どちらかの場所が分からなければ None"""
@@ -615,10 +618,14 @@ class NodesView(View):
         return f"{len(self.items())}台 {self.SORTS[self.app.sort]}"
 
     def key(self, kind, val):
-        if val in ("UP", "DOWN"):
-            self.top = max(0, min(max(0, len(self.items()) - 8), self.top + (1 if val == "DOWN" else -1)))
+        it = self.items()
+        if val in ("UP", "DOWN") and it:
+            self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
+        elif val == "ENTER" and it:
+            self.pick = it[self.index(it)][0]
+            self.app.view = TraceView(self.app, self.pick, self)
         elif val in ("s", "S"):
-            self.app.sort, self.top = (self.app.sort + 1) % 3, 0
+            self.app.sort, self.pick = (self.app.sort + 1) % 3, None
         return super().key(kind, val)
 
     def draw(self, img, d):
@@ -627,8 +634,12 @@ class NodesView(View):
         if not it:
             d.text((14, Y0 + 40), "まだ誰も聞こえていません", fill=SUB, font=a.f12)
         now = time.time()
-        for i, (num, n) in enumerate(it[self.top:self.top + 8]):
+        cur = self.index(it)
+        top = max(0, min(cur - 5, len(it) - 8))
+        for i, (num, n) in enumerate(it[top:top + 8]):
             y = Y0 + i * 16
+            if top + i == cur:
+                d.rectangle((2, y, LCD_W - 3, y + 15), fill=ACC_DIM)
             h = n.get("heard") or 0
             fresh = h and now - h < 7200
             d.ellipse((6, y + 5, 11, y + 10), fill=ACC if h and now - h < 900 else YEL if fresh else NA)
@@ -648,6 +659,111 @@ class NodesView(View):
             if lv:
                 t = "給電" if lv > 100 else f"{lv}%"
                 d.text((LCD_W - 8 - a.f10.getlength(t), y + 1), t, fill=WARN if lv <= 20 else SUB, font=a.f10)
+
+
+class TraceView(View):
+    """相手まで電波がどう通ったか。行きと帰りの SNR を並べる"""
+    title = "経路"
+    help = "ENTER:調べる(電波を出す)  ↑↓:前の結果  ESC:戻る"
+
+    def __init__(self, app, num, back):
+        super().__init__(app)
+        self.num, self.back, self.sel, self.agreed = num, back, 0, False
+
+    def items(self):
+        return [t for t in self.dev.traces if t["to"] == self.num][::-1]
+
+    def status(self):
+        ok = [t for t in self.items() if t["state"] != "wait"]
+        return f"成功 {sum(t['state'] == 'ok' for t in ok)}/{len(ok)}" if ok else ""
+
+    def key(self, kind, val):
+        a, it = self.app, self.items()
+        if val == "ESC":
+            a.view = self.back
+        elif val in ("UP", "DOWN") and it:
+            self.sel = max(0, min(len(it) - 1, self.sel + (1 if val == "DOWN" else -1)))
+        elif val == "ENTER":
+            why = self.dev.tx_block()
+            if why:
+                a.say(why, 4)
+            elif self.agreed or a.ask("経路を調べますか?", f"{self.dev.name(self.num)[:16]} あてに電波を出します", "届かない時は、機器が最大3回まで送ります"):
+                self.agreed = True                               # この画面にいる間は、次から聞かない
+                why = self.mgr.trace(self.num)
+                if why:
+                    a.say(why, 3)
+                else:
+                    self.sel = 0
+        return None
+
+    def color(self, snr):
+        left = self.dev.snr_left(snr)
+        return NA if left is None else BAD if left < 3 else YEL if left < 8 else ACC
+
+    def lane(self, d, y, label, ids, snrs):
+        """機器を横に並べ、間に SNR を書く。snrs は ids の間の数だけ (足りない分は不明)"""
+        a, v = self.app, self.dev
+        d.text((6, y + 7), label, fill=SUB, font=a.f10)
+        x0, x1 = 52, LCD_W - 26
+        xs = [x0 + (x1 - x0) * i / (len(ids) - 1) for i in range(len(ids))]
+        for i, (p, q) in enumerate(zip(xs, xs[1:])):
+            snr = snrs[i] if i < len(snrs) else None
+            c = self.color(snr)
+            d.line((p + 21, y + 14, q - 26, y + 14), fill=c, width=2)
+            d.polygon((q - 21, y + 14, q - 28, y + 10, q - 28, y + 18), fill=c)
+            t = "?" if snr is None else f"{snr:.1f}" + ("dB" if len(ids) < 4 else "")
+            f = a.f10b
+            d.text(((p + q - 6 - f.getlength(t)) / 2, y - 1), t, fill=c, font=f)
+        for x, num in zip(xs, ids):
+            t = "?" if num == 0xFFFFFFFF else (v.nodes.get(num, {}).get("short") or f"{num & 0xFFFF:04x}")[:4]
+            t = "自分" if num == v.my else t
+            d.rounded_rectangle((x - 18, y + 5, x + 18, y + 23), 5, fill=(16, 19, 27), outline=ACC if num == v.my else CYAN)
+            a.fit(d, (x - min(34, a.f10.getlength(t)) / 2, y + 7), t, 34, a.f10, FG)
+
+    def draw(self, img, d):
+        a, v, it, now = self.app, self.dev, self.items(), time.time()
+        v.trace_tick(now)
+        self.sel = max(0, min(self.sel, len(it) - 1))
+        a.fit(d, (6, Y0 - 1), v.name(self.num), 190, a.f14, FG)
+        if not it:
+            d.text((14, Y0 + 34), "ENTER で、相手までの通り道と", fill=SUB, font=a.f12)
+            d.text((14, Y0 + 52), "行き・帰りの電波の強さを調べます", fill=SUB, font=a.f12)
+            return
+        tr = it[self.sel]
+        t = (G.meters(tr["dist"]) + "  " if tr["dist"] is not None else "") + time.strftime("%H:%M:%S", time.localtime(tr["t"]))
+        d.text((LCD_W - 6 - a.f10.getlength(t), Y0 + 2), t, fill=SUB, font=a.f10)
+        if tr["state"] == "ok":
+            self.lane(d, Y0 + 20, "行き", [v.my] + tr["fwd"] + [self.num], tr["sf"])
+            self.lane(d, Y0 + 51, "帰り", [self.num] + tr["back"] + [v.my], tr["sb"])
+            worst = [min((x for x in map(v.snr_left, s) if x is not None), default=None) for s in (tr["sf"], tr["sb"])]
+            t = "余裕  " + "  ".join(f"{k} {w:.0f}dB" for k, w in zip(("行き", "帰り"), worst) if w is not None) + f"   {tr['ms'] / 1000:.1f}秒"
+            low = min((w for w in worst if w is not None), default=99)
+            a.fit(d, (6, Y0 + 81), t + ("   ぎりぎり" if low < 3 else ""), LCD_W - 12, a.f10, BAD if low < 3 else YEL if low < 8 else SUB)
+        elif tr["state"] == "wait":
+            d.text((14, Y0 + 36), "返事を待っています" + "." * (int(now * 2) % 4), fill=WARN, font=a.f16b)
+            d.text((14, Y0 + 60), f"{now - tr['t']:.0f}秒 / {L.TRACE_WAIT}秒", fill=SUB, font=a.f10)
+        else:
+            d.text((14, Y0 + 36), "応答なし", fill=BAD, font=a.f16b)
+            a.fit(d, (14, Y0 + 60), tr["why"], LCD_W - 28, a.f10, SUB)
+        d.line((4, Y0 + 96, LCD_W - 5, Y0 + 96), fill=(34, 40, 52))
+        top = max(0, min(self.sel - 1, len(it) - 2))
+        for i, x in enumerate(it[top:top + 2]):
+            y = Y0 + 98 + i * 15
+            if top + i == self.sel:
+                d.rectangle((2, y, LCD_W - 3, y + 14), fill=ACC_DIM)
+            d.text((6, y), time.strftime("%H:%M", time.localtime(x["t"])), fill=FAINT, font=a.f10)
+            if x["state"] == "ok":
+                for k, (lab, s) in enumerate((("行き", x["sf"]), ("帰り", x["sb"]))):
+                    w = min((q for q in s if q is not None), default=None)
+                    d.text((48 + k * 78, y), lab, fill=SUB, font=a.f10)
+                    d.text((74 + k * 78, y), "?" if w is None else f"{w:.1f}dB", fill=self.color(w), font=a.f10)
+                hop = max(len(x["fwd"]), len(x["back"]))
+                d.text((206, y), f"中継{hop}" if hop else "直接", fill=SUB if hop else CYAN, font=a.f10)
+            else:
+                d.text((48, y), "待っています" if x["state"] == "wait" else "応答なし", fill=WARN if x["state"] == "wait" else BAD, font=a.f10)
+            if x["dist"] is not None:
+                t = G.meters(x["dist"])
+                d.text((LCD_W - 8 - a.f10.getlength(t), y), t, fill=SUB, font=a.f10)
 
 
 class CheckView(View):
@@ -765,7 +881,7 @@ class LinkView(View):
 
 class GpsView(View):
     HELP = "↑↓相手 ←→広さ B:登録 V:座標 L:記録 T:試験 TAB:表 ENT:大"
-    HELP2 = "↑↓:相手 B:登録 V:座標 L:記録 T:テスト TAB:図 ENT:大"
+    HELP2 = "↑↓:相手 B:登録 V:座標 L:記録 T:試験 R:経路 TAB:図 ENT:大"
     CX, CY, R = 71, 86, 62
 
     def __init__(self, app):
@@ -793,6 +909,9 @@ class GpsView(View):
             self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
         elif val == "ENTER":
             a.toggle_big()
+        elif val in ("r", "R") and it:
+            self.pick = it[self.index(it)][0]
+            a.view = TraceView(a, self.pick, self)
         elif val == "TAB":
             a.big = False
             self.table = not self.table
