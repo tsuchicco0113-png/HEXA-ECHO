@@ -20,7 +20,7 @@ import he_link as L
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -32,6 +32,7 @@ STATE_COL = {"ok": ACC, "wait": YEL, "dead": BAD, "off": NA, "load": CYAN}
 DATA = os.path.expanduser("~/.local/share/hexaecho")
 CFG = os.path.expanduser("~/.config/hexaecho")
 CLIP_URL = "http://127.0.0.1:8080/api/latest"
+TEST_N, TEST_GAP = 3, 20             # テスト送信: 何通を何秒おきに
 PHRASES = ["ただいま", "もうすぐ帰るね", "ごはんだよ", "おやすみ", "テストです", "了解"]
 
 MODS = [("status", "STATUS", "稼働状態をくわしく"), ("inbox", "INBOX", "届いた文を読む"), ("send", "SEND", "文を打って送る"),
@@ -106,9 +107,11 @@ class View:
 
 
 class StatusView(View):
-    help = "O:送信オン/オフ  R:読み直す  ESC:戻る"
+    help = "O:送信  T:テスト送信  P:電源を切る  R:読み直す  ESC:戻る"
 
     def status(self):
+        if self.app.test:
+            return f"テスト{self.app.test['tag']} {self.app.test['n']}/{TEST_N}"
         return self.dev.link_name or self.dev.link_msg
 
     def key(self, kind, val):
@@ -117,6 +120,10 @@ class StatusView(View):
         elif val in ("r", "R"):
             self.mgr.kick.set()
             self.app.say("つなぎ直して読み直します")
+        elif val in ("t", "T"):
+            self.app.toggle_test()
+        elif val in ("p", "P"):
+            self.app.power_off()
         return super().key(kind, val)
 
     def draw(self, img, d):
@@ -129,17 +136,17 @@ class StatusView(View):
         d.text((36, Y0 + 23), f"応答 {ago(age)}" if age is not None else v.link_msg[:12], fill=SUB, font=a.f10)
         d.rounded_rectangle((162, Y0, LCD_W - 5, Y0 + 40), 6, fill=(16, 19, 27), outline=(34, 40, 52))
         a.battery(d, 170, Y0 + 5, wide=True)
-        lo, s = v.lora, v.stats
+        lo, s, nz = v.lora, v.stats, v.noise()
         pct = (lambda x: "—" if x is None else f"{x:.1f}%")
         rows = [("稼働", span(v.uptime) + (f" 再起動{v.reboots}" if v.reboots else "")), ("版", v.fw or "—"),
                 ("送信", "—" if not lo else ("オン" if lo.tx_enabled else "オフ")),
                 ("電波受信", ago(time.time() - v.last_rf) if v.last_rf else "まだ"),
-                ("ch使用", pct(v.ch_util)), ("送信率", pct(v.air_util)),
+                ("雑音", f"{nz[0]}dBm {nz[2]}" if nz else "—"), ("ch/送信", f"{pct(v.ch_util)} / {pct(v.air_util)}"),
                 ("受信数", f"{s['rx']} 不良{s['bad']}" if s else "—"), ("送信数", str(s["tx"]) if s else "—")]
         for i, (k, t) in enumerate(rows):
             x, y = 6 + (i % 2) * 158, Y0 + 44 + (i // 2) * 13
             d.text((x, y), k, fill=FAINT, font=a.f10)
-            c = WARN if k == "送信" and v.leaking() else FG
+            c = WARN if k == "送信" and v.leaking() else {"ok": OK, "warn": WARN, "bad": BAD}[nz[1]] if k == "雑音" and nz and st in ("ok", "wait") else FG if st in ("ok", "wait") else SUB
             a.fit(d, (x + 52, y), t, 102, a.f10, c)
         y = Y0 + 98
         d.line((4, y, LCD_W - 5, y), fill=(34, 40, 52))
@@ -333,6 +340,8 @@ class SendView(View):
             d.text((8, Y0 + 100), "電波を出します。ENTER:送る  他のキー:やめる", fill=ACC, font=a.f12)
         elif why:
             a.fit(d, (8, Y0 + 101), "送れません  " + why, LCD_W - 16, a.f10, WARN)
+        elif (v.noise() or (0, "ok"))[1] == "bad":
+            a.fit(d, (8, Y0 + 101), f"雑音 {v.noise()[0]}dBm。空くまで待たされるかもしれません", LCD_W - 16, a.f10, WARN)
         else:
             d.text((8, Y0 + 101), "送信できます  条件OK", fill=OK, font=a.f10)
 
@@ -494,6 +503,7 @@ class App:
         self.hexes = {}
         self.sel, self.view, self.toast = 0, None, ("", 0)
         self.draft, self.last_ch = he_kana.Input(), 0
+        self.test, self.test_no = None, 0
         self.clip, self.scan = clip_latest, L.ble_scan
         self.phrases = [p for p in load_json(CFG + "/phrases.json", PHRASES) if isinstance(p, str) and p] or PHRASES
 
@@ -708,6 +718,46 @@ class App:
             self.say(self.mgr.set_tx(on) or "書き込みました。T-Echo が再起動することがあります", 4)
         return None
 
+    # ---- テスト送信: 番号つきの文を間をあけて送る。相手の画面で RSSI を見比べるため
+    def toggle_test(self):
+        if self.test:
+            self.test = None
+            return self.say("テスト送信を止めました")
+        why = self.dev.tx_block()
+        if why:
+            return self.say(why, 4)
+        tag = chr(65 + self.test_no % 26)
+        if self.ask(f"テスト送信を{TEST_N}通しますか?", f"テスト{tag}1〜{tag}{TEST_N} を{TEST_GAP}秒おきに電波に出します",
+                    f"宛先: {self.dev.channel_name(self.last_ch)}   止める時は STATUS で T"):
+            self.test_no += 1
+            self.test = {"tag": tag, "n": 0, "next": 0.0}
+        return None
+
+    def tick(self):
+        q, now = self.test, time.time()
+        if not q or now < q["next"] or now - self.dev.last_send < L.SEND_GAP:
+            return
+        # 返事を求めない = 自動の送り直しがなく、1つの番号が1回だけ電波に出る
+        why = self.mgr.send_text(f"テスト{q['tag']}{q['n'] + 1}", self.last_ch, want_ack=False)
+        if why:
+            self.test = None
+            self.say(f"テスト送信を止めました: {why}", 5)
+            return
+        q["n"], q["next"] = q["n"] + 1, now + TEST_GAP
+        if q["n"] >= TEST_N:
+            self.test = None
+            self.say(f"テスト{q['tag']} を{TEST_N}通 渡しました。相手の RSSI を見てください", 5)
+        else:
+            self.say(f"テスト{q['tag']}{q['n']} を渡しました ({q['n']}/{TEST_N})")
+
+    def power_off(self):
+        if self.dev.state()[0] != "ok":
+            return self.say("T-Echo とつながっていません")
+        if self.ask("T-Echo の電源を切りますか?", "受信も止まります", "入れる時は T-Echo の横のボタンを1回押します"):
+            self.test = None
+            self.say(self.mgr.power_off() or "電源を切っています…", 6)
+        return None
+
     def save_link(self, kind, addr):
         if not self.sim:
             save_json(CFG + "/link.json", {"kind": kind, "addr": addr})
@@ -734,7 +784,7 @@ class App:
 
     def run(self):
         self.keys.flush(0.4)
-        last, rev, prev = 0.0, -1, None
+        last, rev, prev, off = 0.0, -1, None, False
         while True:
             now = time.time()
             st = self.dev.state()[0]
@@ -743,8 +793,12 @@ class App:
                 self.dev.log("bad", "応答がなくなりました")
             elif prev == "dead" and st == "ok":
                 self.say("T-Echo が戻りました")
+            if self.dev.powered_off and not off:
+                self.say("T-Echo の電源が切れました", 6)
+            off = self.dev.powered_off
             if st in ("ok", "dead"):
                 prev = st
+            self.tick()
             fast = 0.25 if st == "ok" and (self.view is None or isinstance(self.view, StatusView)) else 0.5
             if (self.dev.rev != rev and now - last > 0.12) or now - last > fast:
                 rev, last = self.dev.rev, now

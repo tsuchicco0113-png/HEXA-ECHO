@@ -15,7 +15,7 @@ import hexaecho as H  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else None
 n_ok = n_ng = 0
-signal.alarm(120)                                   # 止まったら終わらせる
+signal.alarm(150)                                   # 止まったら終わらせる
 
 
 def t(name, cond, info=""):
@@ -87,12 +87,13 @@ t("設定の書き戻し: 知らない項目が残る", P.parse(lo.raw).get(250)
 
 # ---- 通し (本物の SerialLink を擬似端末につなぐ)
 L.HEARTBEAT_SEC = 0.5
+L.STATS_SEC = 0.5
 L.SEND_GAP = 0
 tmp = tempfile.mkdtemp()
 cur = [F.FakeTEcho()]
 cur[0].start()
 dev = L.Device(tmp + "/m.json")
-mgr = L.Manager(dev, ports=lambda: [(cur[0].path, "T-Echo")] if cur[0] else [])
+mgr = L.Manager(dev, ports=lambda: [(cur[0].path, "T-Echo")] if cur[0] and cur[0].alive else [])
 mgr.start()
 t("接続して設定を読む", until(lambda: dev.ready and dev.level == 78 and dev.stats))
 t("名前・版・機種", dev.name(F.P1) == "HEXA P1 屋根" and dev.fw.startswith("2.8.4") and dev.hw == 7)
@@ -150,7 +151,17 @@ for x in (40, 95, 170, 260):
     dev.beats.append((now - x, "rx"))
 dev.beats.append((now - 120, "tx"))
 snap("home")
-press("1"); snap("status"); press("ESC")
+press("1"); snap("status")
+t("雑音: 静か", dev.noise() == (-104, "ok", "静か"), dev.noise())
+cur[0].noise = -77
+t("雑音は聞き直して更新", until(lambda: dev.noise()[0] == -77) and dev.noise()[1] == "bad" and cur[0].asked >= 1)
+snap("status_noisy"); press("ESC", "3"); snap("send_noisy"); press("ESC")
+cur[0].noise = -88
+t("雑音: やや多い", until(lambda: dev.noise()[1] == "warn"))
+cur[0].noise = 0
+t("雑音: 測れていない時は出さない", until(lambda: dev.noise() is None))
+cur[0].noise = -104; until(lambda: dev.noise())
+t("雑音を聞いても電波には出ない", not cur[0].got)
 press("3"); snap("send_empty")
 typ("tadaima.ky"); snap("send_typing")
 press("BS", "BS", "RIGHT", "ENTER"); snap("send_confirm")
@@ -167,13 +178,34 @@ press("3", "DOWN"); t("CLIP から入る", app.draft.text.startswith("本日の�
 app.draft.set("あ" * 67); press("ENTER"); t("長すぎは確認に進まない", not app.view.confirm); app.draft.set(""); press("ESC")
 t("長すぎを送信側でも拒む", mgr.send_text("あ" * 67) is not None)
 
+# テスト送信
+H.TEST_GAP = 0.4
+base = len(cur[0].got)
+Keys.q = [("ACT", "ESC")]
+press("1", "t"); app.tick()
+t("テスト: やめるなら送らない", app.test is None and len(cur[0].got) == base)
+Keys.q = [("ACT", "ENTER")]
+press("t"); app.tick(); app.toast = ("", 0); snap("status_test")
+app.tick()
+t("テスト: 間をあける", app.test and app.test["n"] == 1)
+t("テスト: 3通で終わる", until(lambda: app.tick() or app.test is None))
+until(lambda: len(cur[0].got) == base + 3)
+g = cur[0].got[base:]
+t("テスト: 番号つきで1回ずつ・返事を求めない", [x[1].decode() for x in g] == ["テストA1", "テストA2", "テストA3"] and not any(x[3].get(10) for x in g), g)
+Keys.q = [("ACT", "ENTER")]
+press("t"); app.tick(); press("t"); time.sleep(0.5); app.tick()
+t("テスト: 2回目は B、途中で止まる", cur[0].got[-1][1].decode() == "テストB1" and len(cur[0].got) == base + 4)
+press("ESC")
+
 # 送信オフ
 Keys.q = [("ACT", "ENTER")]
 press("5", "o")
 t("送信オフを書き込む", until(lambda: not P.Lora(cur[0].lora).tx_enabled))
 t("オフを読み直して反映", until(lambda: dev.ready and dev.lora and not dev.lora.tx_enabled, 8))
 t("オフなら送れない", mgr.send_text("x") == "T-Echo の送信がオフ", mgr.send_text("x"))
-app.toast = ("", 0); snap("check_off"); press("ESC")
+app.toast = ("", 0); snap("check_off"); press("ESC", "1", "t")
+t("送信オフではテストを始めない", app.test is None and "オフ" in app.toast[0], app.toast)
+press("ESC")
 
 # 応答なし
 cur[0].mute = True
@@ -216,6 +248,29 @@ cur[0].start(); until(lambda: dev.ready, 8)
 t("古い版は書き換えない", mgr.fix_lora() is not None and not cur[0].got)
 t("条件外で送信オンにできない", mgr.set_tx(True) is not None)
 t("送信オフは古い版でもできる", mgr.set_tx(False) is None and until(lambda: cur[0].got))
+
+# 電源を切る
+Keys.q = [("ACT", "ESC")]
+app.view = None; press("1", "p"); time.sleep(0.3)
+t("電源: やめるなら切らない", cur[0].alive and not dev.off_req)
+Keys.q = [("ACT", "ENTER")]
+press("p")
+t("電源を切る", until(lambda: dev.powered_off and dev.state()[1] == "電源オフ") and not cur[0].alive, dev.state())
+time.sleep(2.3)
+t("つなぎ直しを試しても 電源オフ のまま", dev.state()[1] == "電源オフ" and dev.link_msg == "電源を切りました", (dev.state(), dev.link_msg))
+app.toast = ("", 0); snap("status_off"); press("ESC"); snap("home_poweroff"); press("1", "p")
+t("切れている時は指示しない", "つながって" in app.toast[0])
+cur[0] = F.FakeTEcho(); cur[0].start()
+t("入れ直すと戻る", until(lambda: dev.ready and dev.state()[0] == "ok", 8) and not dev.powered_off)
+L.OFF_SEC = 0.3
+dev.off_req = time.time()
+t("切れなければ知らせる", until(lambda: dev.events[-1][2] == "電源が切れていません", 3))
+L.OFF_SEC = 40
+old, cur[0] = cur[0], None
+old.unplug()
+t("ただ抜いた時は 未接続", until(lambda: dev.state()[0] == "off") and dev.state()[1] == "未接続")
+cur[0] = F.FakeTEcho(); cur[0].start(); until(lambda: dev.ready, 8)
+app.view = None
 d2 = L.Device(tmp + "/m.json")
 t("文は保存される", len(d2.messages) == len(dev.messages) and len(d2.messages) >= 2)
 

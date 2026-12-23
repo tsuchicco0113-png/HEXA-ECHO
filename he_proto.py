@@ -167,6 +167,15 @@ def admin_set_lora(my_node, lora_raw, pid):
     return packet(my_node, PORT_ADMIN, enc(34, enc(6, lora_raw)), pid)
 
 
+def admin_shutdown(my_node, sec, pid):
+    return packet(my_node, PORT_ADMIN, enc(98, sec), pid)
+
+
+def ask_stats(my_node, pid):
+    """自分の T-Echo に LocalStats (雑音・送受信数) を聞く。自分宛てなので電波には出ない"""
+    return packet(my_node, PORT_TELEMETRY, enc(6, b""), pid, want_response=True)
+
+
 # ---------------------------------------------------------------- LoRa 設定
 LORA_TX_ENABLED, LORA_TX_POWER, LORA_SLOT = 9, 10, 11
 

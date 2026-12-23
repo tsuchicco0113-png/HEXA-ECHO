@@ -27,7 +27,7 @@ class FakeTEcho(threading.Thread):
         self.lora, self.fw, self.level, self.relay = lora_raw or lora(), fw, level, relay
         self.mute, self.got, self.up, self.beats = False, [], 93600, 0
         self.df = P.Deframer()
-        self.alive = True
+        self.alive, self.noise, self.asked = True, -104, 0
 
     def tx(self, num, body):
         if not self.mute:
@@ -46,7 +46,7 @@ class FakeTEcho(threading.Thread):
         self.pkt(ME, P.PORT_TELEMETRY, P.enc(2, self.metrics()))
 
     def stats(self):
-        self.pkt(ME, P.PORT_TELEMETRY, P.enc(6, P.enc(4, 41) + P.enc(5, 318) + P.enc(6, 2) + P.enc(7, 3) + P.enc(15, -104)))
+        self.pkt(ME, P.PORT_TELEMETRY, P.enc(6, P.enc(4, 41 + sum(g[0] == 1 for g in self.got)) + P.enc(5, 318) + P.enc(6, 2) + P.enc(7, 3) + P.enc(15, self.noise)))
 
     def config(self, nonce):
         now = int(time.time())
@@ -84,9 +84,16 @@ class FakeTEcho(threading.Thread):
 
     def packet(self, p):
         data = P.parse(p[4])
+        if data[1] == P.PORT_TELEMETRY:
+            assert data.get(3) == 1 and p[2] == ME and 6 in P.parse(data[2])
+            self.asked += 1
+            return self.stats()
         self.got.append((data[1], data[2], p.get(3, 0), p))
         if data[1] == P.PORT_ADMIN:
-            cfg = P.parse(P.parse(data[2])[34])
+            adm = P.parse(data[2])
+            if 98 in adm:
+                return self.unplug()
+            cfg = P.parse(adm[34])
             self.lora = cfg[6]
             return
         self.tx(11, P.enc(2, 15) + P.enc(3, 16) + P.enc(4, p[6]))

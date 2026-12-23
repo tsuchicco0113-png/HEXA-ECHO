@@ -21,6 +21,9 @@ ALIVE_SEC, WAIT_SEC = 25, 60       # 最後の応答からの秒数: 動作中 /
 SEND_GAP = 5                       # 続けて送る時の最短の間隔
 MAX_TEXT = 200                     # 1通の上限 (バイト)。Field Lab と同じ
 MSG_KEEP = 300
+STATS_SEC = 30                     # 雑音と送受信数を聞く間隔 (放っておくと T-Echo は15分おきにしか知らせない)
+OFF_SEC = 40                       # 電源を切る指示から、これだけ待っても返事が続けば失敗とみなす
+LBT_DBM = -80                      # 送る直前にこれ以上の電波や雑音があると、T-Echo は空くまで待つ (ファームの定数)
 
 # 送信を許す条件 (機種ごと)。数字の出どころは README の「送信の条件」
 RULES = {7: {"bw": 125, "freq": 923.0, "slot": 13, "dbm": 4}}
@@ -96,6 +99,8 @@ class Device:
         self.reboots = 0
         self.last_send = 0.0
         self.alarm = ""
+        self.off_req = 0.0                                # 電源を切る指示を出した時刻
+        self.powered_off = False
         self.reset()
         self.load()
 
@@ -139,7 +144,7 @@ class Device:
         """('ok'|'wait'|'dead'|'off'|'load', 表示, 最後の応答からの秒)"""
         now = now or time.time()
         if self.link != "接続":
-            return "off", "未接続", None
+            return "off", "電源オフ" if self.powered_off else "未接続", None
         age = now - self.last_seen if self.last_seen else None
         if not self.ready:
             return ("dead", "応答なし", age) if age is not None and age > WAIT_SEC else ("load", "読込中", age)
@@ -166,6 +171,13 @@ class Device:
         if not self.lora.tx_enabled:
             return "T-Echo の送信がオフ"
         return None
+
+    def noise(self):
+        """(dBm, 'ok'|'warn'|'bad', 言葉)。測れていなければ None"""
+        n = self.stats.get("noise")
+        if not n:
+            return None
+        return (n, "bad", "強い 送信待ち") if n >= LBT_DBM else (n, "warn", "やや多い") if n >= LBT_DBM - 10 else (n, "ok", "静か")
 
     def leaking(self):
         """条件に合わないのに送信がオン = T-Echo が自分で電波を出してしまう"""
@@ -533,14 +545,17 @@ class Manager(threading.Thread):
             except Exception as e:                              # bleak の例外など。落とさず出して再試行
                 why = str(e) or type(e).__name__
             was = self.dev.link == "接続"
+            gone = was and self.dev.off_req and time.time() - self.dev.off_req < OFF_SEC
             if self.lnk:
                 self.lnk.close()
                 self.lnk = None
             with self.dev.lock:
-                self.dev.link, self.dev.link_msg = "切断", why or "つなぎ直します"
+                self.dev.powered_off = self.dev.powered_off or bool(gone)
+                self.dev.off_req = 0.0
+                self.dev.link, self.dev.link_msg = "切断", "電源を切りました" if self.dev.powered_off else why or "つなぎ直します"
                 self.dev.ready = False                          # 前の機器の設定で判定しない
                 if was:
-                    self.dev.log("bad", f"切断: {self.dev.link_msg}")
+                    self.dev.log("ok" if gone else "bad", self.dev.link_msg if gone else f"切断: {self.dev.link_msg}")
                     for m in self.dev.messages:
                         if m["dir"] == "out" and m["state"] == "sending":
                             m["state"], m["why"] = "ng", "切断された"
@@ -552,12 +567,13 @@ class Manager(threading.Thread):
         with d.lock:
             d.reset()
             d.link, d.link_name, d.link_msg = "接続", f"{self.lnk.kind} {name}", ""
-            d.last_seen = 0.0
+            d.last_seen, d.off_req, d.powered_off = 0.0, 0.0, False
             d.log("ok", f"接続: {d.link_name}")
         while not self.out.empty():                             # 前の接続で残った送信は流さない
             self.out.get_nowait()
         opened = next_beat = asked = time.time()
         next_beat += HEARTBEAT_SEC
+        next_stats = opened + STATS_SEC
         self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
         while not self.stop_ev.is_set() and not self.kick.is_set():
             for b in self.lnk.read(0.1):
@@ -572,6 +588,12 @@ class Manager(threading.Thread):
             if now >= next_beat:
                 next_beat = now + HEARTBEAT_SEC
                 self.lnk.write(P.heartbeat())
+            if d.ready and d.my and now >= next_stats:
+                next_stats = now + STATS_SEC
+                self.lnk.write(P.ask_stats(d.my, random.randint(1, 0xFFFFFFFE)))
+            if d.off_req and now - d.off_req > OFF_SEC:
+                d.off_req = 0.0
+                d.log("bad", "電源が切れていません")
             if not d.ready and now - asked > 15:                # 設定が来ない時は聞き直す
                 asked = now
                 self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
@@ -583,7 +605,7 @@ class Manager(threading.Thread):
         self.kick.set()
 
     # ---- 操作
-    def send_text(self, txt, ch=0):
+    def send_text(self, txt, ch=0, want_ack=True):
         """送る。送れない時は理由を返す (成功は None)"""
         d = self.dev
         raw = txt.encode()
@@ -605,7 +627,17 @@ class Manager(threading.Thread):
             d.messages.append({"dir": "out", "t": now, "id": pid, "ch": ch, "text": txt, "state": "sending", "why": ""})
             d.rev += 1
             d.save()
-            self.out.put((0, P.packet(P.BROADCAST, P.PORT_TEXT, raw, pid, ch, want_ack=True, hop_limit=d.lora.hop_limit)))
+            self.out.put((0, P.packet(P.BROADCAST, P.PORT_TEXT, raw, pid, ch, want_ack=want_ack, hop_limit=d.lora.hop_limit)))
+        return None
+
+    def power_off(self):
+        d = self.dev
+        with d.lock:
+            if d.state()[0] != "ok" or not d.my:
+                return "T-Echo とつながっていません"
+            d.off_req = time.time()
+            self.out.put((0, P.admin_shutdown(d.my, 2, random.randint(1, 0xFFFFFFFE))))
+            d.log("warn", "電源を切る指示を出しました")
         return None
 
     def _set_lora(self, what, **kw):
