@@ -30,6 +30,7 @@ NODES_SEC = 1800                   # Bluetooth でノード一覧を読み直す
 ASK_SEC = 15                       # 設定を読んでいる途中で、これだけ何も届かなければ聞き直す
 WRITE_SEC = 20                     # Bluetooth の書き込み1回の待ち時間
 OFF_SEC = 40                       # 電源を切る指示から、これだけ待っても返事が続けば失敗とみなす
+SHORT_SEC = 0.4                    # 1回の送信の目安。空き確認が 5ms 未満の方式の上限 (5ms 以上なら 4秒)。T-Echo がどちらかは未確認
 LBT_DBM = -80                      # 送る直前にこれ以上の電波や雑音があると、T-Echo は空くまで待つ (ファームの定数)
 
 # 送信を許す条件 (機種ごと)。数字の出どころは README の「送信の条件」
@@ -109,6 +110,7 @@ class Device:
         self.beats = collections.deque(maxlen=900)       # (時刻, 'dev'|'rx'|'tx')
         self.batt = he_batt.History()
         self.who = "T-Echo"                              # つないでいる (最後につないだ) 機器の呼び名
+        self.noises = collections.deque(maxlen=2880)      # (時刻, 雑音 dBm)。30秒おきで24時間。画面用で保存しない
         self.arrived = 0                                 # 届いた文の数 (音を鳴らす合図)
         self.messages = collections.deque(maxlen=MSG_KEEP)
         self.unread = 0
@@ -264,6 +266,7 @@ class Device:
             if self.batt.num is not None:
                 self.reboots, self.last_rf, self.alarm = 0, 0.0, ""
                 self.beats.clear()
+                self.noises.clear()
                 self.trail = G.Trail()
             self.batt.use(self.my, now)
 
@@ -453,6 +456,8 @@ class Device:
                 s = P.parse(t[6])
                 self.stats = {"tx": s.get(4, 0), "rx": s.get(5, 0), "bad": s.get(6, 0), "online": s.get(7, 0),
                               "dropped": s.get(14, 0), "noise": P.i32(s.get(15, 0))}
+                if self.stats["noise"]:
+                    self.noises.append((now, self.stats["noise"]))
         elif port == P.PORT_ROUTING and 6 in data:
             m = self._sent(data[6])
             if m and m["state"] in ("sending", "queued"):

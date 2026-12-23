@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -31,6 +31,7 @@ ACC_DIM = (46, 56, 18)
 ACC_BG = (30, 36, 16)
 WARN, BAD, OK = (255, 150, 60), (255, 70, 90), (90, 220, 130)
 CYAN, YEL, NA, FAINT = (90, 220, 240), (255, 214, 90), (70, 76, 90), (90, 98, 115)
+NOISE = (190, 130, 255)
 STATE_COL = {"ok": ACC, "wait": YEL, "dead": BAD, "off": NA, "load": CYAN}
 DATA = os.path.expanduser("~/.local/share/hexaecho")
 CFG = os.path.expanduser("~/.config/hexaecho")
@@ -112,7 +113,7 @@ class View:
 
 
 class StatusView(View):
-    help = "O:送信 T:テスト B:電池 P:電源 R:読直し ESC:戻る"
+    help = "O:送信 T:テスト B:電池 N:雑音 P:電源 R:読直し ENT:大"
 
     def status(self):
         if self.app.test:
@@ -131,12 +132,18 @@ class StatusView(View):
             self.app.power_off()
         elif val in ("b", "B"):
             self.app.view = BattView(self.app)
+        elif val in ("n", "N"):
+            self.app.view = NoiseView(self.app)
+        elif val == "ENTER":
+            self.app.toggle_big()
         return super().key(kind, val)
 
     def draw(self, img, d):
         a, v = self.app, self.dev
         st, word, age = v.state()
         col = STATE_COL[st]
+        if a.big:
+            return self.draw_big(d, st, word, age)
         d.rounded_rectangle((4, Y0, 156, Y0 + 40), 6, fill=(16, 19, 27), outline=col)
         a.pulse(d, 20, Y0 + 20, st)
         d.text((36, Y0 + 3), word, fill=col, font=a.f16b)
@@ -161,6 +168,81 @@ class StatusView(View):
         for i, (t, kind, txt) in enumerate(list(v.events)[-2:][::-1]):
             d.text((6, y + 2 + i * 13), time.strftime("%H:%M:%S", time.localtime(t)), fill=FAINT, font=a.f10)
             a.fit(d, (58, y + 2 + i * 13), txt, LCD_W - 64, a.f10, cols.get(kind, SUB))
+
+
+    def draw_big(self, d, st, word, age):
+        """歩きながら・明るい屋外用。大事な数字だけ"""
+        a, v, live = self.app, self.dev, st in ("ok", "wait")
+        a.pulse(d, 16, Y0 + 24, st)
+        d.text((32, Y0 - 4), word, fill=STATE_COL[st], font=a.f38b)
+        lv, est = v.level, v.charge_est()
+        t = "—" if not lv else f"{lv}%" if lv <= 100 else "給電" if est is None else f"約{est}%"
+        f = a.f38b if a.f38b.getlength(t) < 118 else a.f26b
+        d.text((LCD_W - 6 - f.getlength(t), Y0 - 4 if f is a.f38b else Y0 + 5), t, font=f,
+               fill=NA if not live or not lv else CYAN if lv > 100 else BAD if lv <= 20 else WARN if lv <= 35 else FG)
+        d.line((4, Y0 + 47, LCD_W - 5, Y0 + 47), fill=(34, 40, 52))
+        nz = v.noise()
+        cells = [("雑音", f"{nz[0]}" if nz else "—", {"ok": OK, "warn": WARN, "bad": BAD}[nz[1]] if nz else NA),
+                 ("最後の受信", ago(time.time() - v.last_rf) if v.last_rf else "まだ", CYAN if v.last_rf else NA),
+                 ("送信", "—" if not v.lora else "オン" if v.lora.tx_enabled else "オフ", NA if not v.lora else WARN if v.leaking() else ACC if v.lora.tx_enabled else SUB),
+                 ("未読", str(v.unread), ACC if v.unread else SUB)]
+        for i, (k, t, c) in enumerate(cells):
+            x, y = 8 + (i % 2) * 156, Y0 + 51 + (i // 2) * 41
+            d.text((x, y + 9), k, fill=SUB, font=a.f10)
+            a.fit(d, (x + 26 if len(k) == 2 else x + 54, y), t, 122 if len(k) == 2 else 96, a.f26b, c if live else NA)
+
+
+class NoiseView(View):
+    title = "雑音"
+    help = "←→:表示の長さ  ESC:戻る"
+    SPANS = (0.5, 1, 3, 12, 24)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.i = 1
+
+    def status(self):
+        return self.dev.who
+
+    def key(self, kind, val):
+        if val in ("LEFT", "RIGHT"):
+            self.i = max(0, min(len(self.SPANS) - 1, self.i + (1 if val == "RIGHT" else -1)))
+        elif val == "ESC":
+            self.app.view = StatusView(self.app)
+        return None
+
+    def draw(self, img, d):
+        a, v, now = self.app, self.dev, time.time()
+        sec = self.SPANS[self.i] * 3600
+        pts = [p for p in v.noises if now - p[0] < sec]
+        nz = v.noise()
+        col = (lambda q: BAD if q >= L.LBT_DBM else WARN if q >= L.LBT_DBM - 10 else OK)
+        d.text((8, Y0 - 3), f"{nz[0]}dBm" if nz else "—", fill=col(nz[0]) if nz else NA, font=a.f22b)
+        if pts:
+            busy = sum(q >= L.LBT_DBM for _, q in pts) / len(pts) * 100
+            hi = max(pts, key=lambda p: p[1])
+            d.text((120, Y0 - 1), f"いちばん強い時 {hi[1]}dBm  {time.strftime('%H:%M', time.localtime(hi[0]))}", fill=SUB, font=a.f10)
+            d.text((120, Y0 + 12), f"送信待ちになる強さ: {busy:.0f}% の時間", fill=BAD if busy >= 10 else SUB, font=a.f10)
+        x0, x1, y0, y1 = 36, LCD_W - 8, Y0 + 30, Y1 - 15
+        lo, hi = -120, max(-70, max((q for _, q in pts), default=-120) + 5)
+        fx = (lambda t: x1 - (now - t) / sec * (x1 - x0))
+        fy = (lambda q: y1 - (max(lo, q) - lo) / (hi - lo) * (y1 - y0))
+        d.rectangle((x0, y0, x1, y1), fill=(12, 14, 20), outline=(34, 40, 52))
+        for q in range(-120, int(hi) + 1, 20):
+            c = (110, 40, 52) if q == L.LBT_DBM else (34, 40, 52)
+            d.line((x0, fy(q), x1, fy(q)), fill=c)
+            t = str(q)
+            d.text((x0 - 4 - a.f10.getlength(t), min(fy(q) - 7, y1 - 11)), t, fill=BAD if q == L.LBT_DBM else FAINT, font=a.f10)
+        for k in range(4):
+            h = sec * (3 - k) / 3
+            x, t = x0 + (x1 - x0) * k / 3, "いま" if k == 3 else f"{h / 60:.0f}分前" if h < 7200 else f"{h / 3600:.0f}時間前"
+            w = a.f10.getlength(t)
+            d.text((min(max(x - w / 2, x0), LCD_W - 4 - w), y1 + 1), t, fill=FAINT, font=a.f10)
+        for p, q in zip(pts, pts[1:]):
+            if q[0] - p[0] < 180:
+                d.line((fx(p[0]), fy(p[1]), fx(q[0]), fy(q[1])), fill=col(max(p[1], q[1])), width=2)
+        if len(pts) < 2:
+            d.text((x0 + 60, (y0 + y1) / 2 - 8), "開いている間、30秒ごとに記録", fill=SUB, font=a.f10)
 
 
 class BattView(View):
@@ -233,21 +315,60 @@ class BattView(View):
 
 
 class InboxView(View):
-    help = "↑↓:選ぶ  ENTER:全文/返す  ESC:戻る"
+    help = "↑↓:選ぶ  ENTER:全文/返す  TAB:相手ごと  ESC:戻る"
 
     def __init__(self, app):
         super().__init__(app)
         self.sel, self.full, self.scroll = 0, False, 0
+        self.people, self.who, self.at = False, None, None       # 相手の一覧を出すか / しぼり込んだ相手 / 選んでいる文
+        self.fresh = []                                          # 前に開いた後に届いた文
+        self.take_unread()
+
+    def take_unread(self):
+        got = [m for m in self.dev.messages if m["dir"] == "in"]
+        self.fresh += got[len(got) - self.dev.unread:] if self.dev.unread else []
         self.dev.unread = 0
 
+    def is_new(self, m):
+        return any(m is x for x in self.fresh)
+
     def items(self):
-        return list(self.dev.messages)[::-1]
+        ms = list(self.dev.messages)[::-1]
+        if self.who is None:
+            return ms
+        chans = {m["ch"] for m in ms if m["dir"] == "in" and m.get("from") == self.who and not m.get("dm")}
+        # 自分の文は全員あてなので、その相手と同じチャンネルの物を並べる
+        return [m for m in ms if (m.get("from") == self.who if m["dir"] == "in" else m["ch"] in chans)]
+
+    def groups(self):
+        """[(相手, 名前, 最後の文, 件数, 新しい件数)] 新しい順"""
+        g = {}
+        for m in self.dev.messages:
+            if m["dir"] == "in":
+                g.setdefault(m.get("from"), []).append(m)
+        return sorted(((k, x[-1]["name"], x[-1], len(x), sum(map(self.is_new, x))) for k, x in g.items()), key=lambda x: -x[2]["t"])
 
     def status(self):
-        return f"{len(self.dev.messages)}件"
+        if self.people:
+            return f"{len(self.groups())}人"
+        return f"{len(self.items())}件" + ("" if self.who is None else " " + self.dev.name(self.who)[:10])
 
     def key(self, kind, val):
+        if val == "TAB" and not self.full:
+            self.people, self.who, self.sel, self.at = not self.people, None, 0, None
+            return None
+        if self.people:
+            g = self.groups()
+            if val in ("UP", "DOWN") and g:
+                self.sel = max(0, min(len(g) - 1, self.sel + (1 if val == "DOWN" else -1)))
+            elif val == "ENTER" and g:
+                self.who, self.people, self.sel, self.at = g[min(self.sel, len(g) - 1)][0], False, 0, None
+            return super().key(kind, val)
+        if val == "ESC" and self.who is not None and not self.full:
+            self.people, self.who, self.sel, self.at = True, None, 0, None
+            return None
         it = self.items()
+        self.follow(it)
         if self.full:
             if val == "ESC":
                 self.full = False
@@ -260,16 +381,43 @@ class InboxView(View):
             self.sel = max(0, min(len(it) - 1, self.sel + (1 if val == "DOWN" else -1)))
         elif val == "ENTER" and it:
             self.full, self.scroll = True, 0
+        self.at = it[self.sel] if it and (self.sel or self.full) else None
         return super().key(kind, val)
+
+    def follow(self, it):
+        """新しい文が届いても、選んでいた文がずれないように"""
+        if self.at is not None:
+            self.sel = next((i for i, m in enumerate(it) if m is self.at), self.sel)
+        self.sel = max(0, min(self.sel, len(it) - 1))
+
+    def draw_people(self, d):
+        a, g = self.app, self.groups()
+        if not g:
+            d.text((14, Y0 + 40), "まだ何も届いていません", fill=SUB, font=a.f12)
+        self.sel = max(0, min(self.sel, len(g) - 1))
+        top = max(0, min(self.sel - 2, len(g) - 4))
+        for i, (_, name, m, n, new) in enumerate(g[top:top + 4]):
+            y = Y0 + i * 32
+            if top + i == self.sel:
+                d.rectangle((2, y, LCD_W - 3, y + 30), fill=ACC_DIM)
+            if new:
+                d.rectangle((2, y, 4, y + 30), fill=ACC)
+            a.fit(d, (10, y), name, 170, a.f12, ACC if new else CYAN)
+            t = when(m["t"])
+            d.text((LCD_W - 8 - a.f10.getlength(t), y + 2), t, fill=FAINT, font=a.f10)
+            t = f"新着{new}" if new else f"{n}件"
+            d.text((LCD_W - 50 - a.f10.getlength(t), y + 2), t, fill=ACC if new else SUB, font=a.f10b if new else a.f10)
+            a.fit(d, (10, y + 15), m["text"], LCD_W - 20, a.f10, FG if new else SUB)
 
     MARK = {"sending": ("…", YEL), "queued": ("送信", FG), "relayed": ("中継済", OK), "alone": ("中継なし", WARN), "ng": ("失敗", BAD)}
 
     def draw(self, img, d):
         a, v = self.app, self.dev
-        if v.unread:                                         # 開いている間に届いた分は、選んでいた文がずれないように
-            self.sel += v.unread if (self.sel or self.full) else 0
-            v.unread = 0
+        self.take_unread()
+        if self.people:
+            return self.draw_people(d)
         it = self.items()
+        self.follow(it)
         if not it:
             d.text((14, Y0 + 40), "まだ何も届いていません", fill=SUB, font=a.f12)
             return
@@ -295,7 +443,10 @@ class InboxView(View):
             y = Y0 + i * 16
             if top + i == self.sel:
                 d.rectangle((2, y, LCD_W - 3, y + 15), fill=ACC_DIM)
-            d.text((6, y + 1), when(m["t"]), fill=FAINT, font=a.f10)
+            new = self.is_new(m)
+            if new:
+                d.rectangle((2, y, 4, y + 15), fill=ACC)
+            d.text((6, y + 1), when(m["t"]), fill=ACC if new else FAINT, font=a.f10)
             mine = m["dir"] == "out"
             a.fit(d, (40, y + 1), "自分" if mine else m["name"], 62, a.f10, ACC if mine else CYAN)
             right = LCD_W - 6
@@ -303,7 +454,7 @@ class InboxView(View):
                 t, c = self.MARK[m["state"]]
                 right -= a.f10.getlength(t)
                 d.text((right, y + 1), t, fill=c, font=a.f10)
-            a.fit(d, (106, y + 1), m["text"], right - 112, a.f10, FG)
+            a.fit(d, (106, y + 1), m["text"], right - 112, a.f10b if new else a.f10, FG)
 
 
 class SendView(View):
@@ -394,8 +545,19 @@ class SendView(View):
         ms = v.airtime(n)
         over = n > L.MAX_TEXT
         t = f"{n}/{L.MAX_TEXT}B" + (f"  約{ms / 1000:.1f}秒" if ms else "")
-        d.text((LCD_W - 6 - a.f10.getlength(t), Y0), t, fill=BAD if over else SUB, font=a.f10)
-        box = (4, Y0 + 16, LCD_W - 5, Y0 + 96)
+        slow = ms / 1000 > L.SHORT_SEC
+        d.text((LCD_W - 6 - a.f10.getlength(t), Y0), t, fill=BAD if over else YEL if slow else SUB, font=a.f10)
+        top = v.airtime(L.MAX_TEXT)
+        if top:                                                # 送信時間のものさし。右端 = 200バイトの時、縦線 = 0.4秒
+            x0, x1, y = 5, LCD_W - 6, Y0 + 15
+            mark = x0 + (x1 - x0) * min(1, L.SHORT_SEC * 1000 / top)
+            end = x0 + (x1 - x0) * min(1, ms / top)
+            d.rectangle((x0, y, x1, y + 2), fill=(34, 40, 52))
+            d.rectangle((x0, y, min(end, mark), y + 2), fill=ACC)
+            if end > mark:
+                d.rectangle((mark, y, end, y + 2), fill=BAD if over else YEL)
+            d.rectangle((mark, y - 2, mark + 1, y + 4), fill=FG)
+        box = (4, Y0 + 20, LCD_W - 5, Y0 + 98)
         d.rounded_rectangle(box, 6, fill=(16, 19, 27), outline=ACC if self.confirm else (50, 58, 74))
         done = len(self.inp.text)
         lines = a.wrap(self.inp.text + self.inp.pend, a.f14, LCD_W - 26) or [""]
@@ -419,26 +581,44 @@ class SendView(View):
         elif (v.noise() or (0, "ok"))[1] == "bad":
             a.fit(d, (8, Y0 + 101), f"雑音 {v.noise()[0]}dBm。空くまで待たされるかもしれません", LCD_W - 16, a.f10, WARN)
         else:
-            d.text((8, Y0 + 101), "送信できます  条件OK", fill=OK, font=a.f10)
+            d.text((8, Y0 + 101), "送信できます  条件OK" + (f"   ({L.SHORT_SEC}秒の目安を超えます)" if slow else ""), fill=YEL if slow else OK, font=a.f10)
 
 
 class NodesView(View):
-    help = "↑↓:選ぶ  ESC:戻る"
+    help = "↑↓:送る  S:並び替え (新しい/強い/近い)  ESC:戻る"
+    SORTS = ("新しい順", "強い順", "近い順")
 
     def __init__(self, app):
         super().__init__(app)
         self.top = 0
 
+    def far(self, num):
+        """相手までの距離 (m)。どちらかの場所が分からなければ None"""
+        v, sp = self.dev, self.dev.spot(num)
+        return G.distance(v.gps["pos"], sp[0]) if v.gps and sp else None
+
+    @staticmethod
+    def rssi(n):
+        """直接聞こえた時の強さ。中継ぶんは中継した機器の強さなので使わない"""
+        return n.get("rssi") if n.get("hops") in (0, None) else None
+
     def items(self):
-        v = self.dev
-        return sorted(((k, n) for k, n in v.nodes.items() if k != v.my), key=lambda x: -(x[1].get("heard") or 0))
+        v, mode = self.dev, self.app.sort
+        it = sorted(((k, n) for k, n in v.nodes.items() if k != v.my), key=lambda x: -(x[1].get("heard") or 0))
+        if mode == 1:
+            it.sort(key=lambda x: -(self.rssi(x[1]) or -999))
+        elif mode == 2:
+            it.sort(key=lambda x: (lambda m: 1e12 if m is None else m)(self.far(x[0])))
+        return it
 
     def status(self):
-        return f"{len(self.items())}台"
+        return f"{len(self.items())}台 {self.SORTS[self.app.sort]}"
 
     def key(self, kind, val):
         if val in ("UP", "DOWN"):
             self.top = max(0, min(max(0, len(self.items()) - 8), self.top + (1 if val == "DOWN" else -1)))
+        elif val in ("s", "S"):
+            self.app.sort, self.top = (self.app.sort + 1) % 3, 0
         return super().key(kind, val)
 
     def draw(self, img, d):
@@ -451,13 +631,19 @@ class NodesView(View):
             y = Y0 + i * 16
             h = n.get("heard") or 0
             fresh = h and now - h < 7200
-            d.ellipse((6, y + 5, 11, y + 10), fill=ACC if fresh else NA)
+            d.ellipse((6, y + 5, 11, y + 10), fill=ACC if h and now - h < 900 else YEL if fresh else NA)
             a.fit(d, (17, y + 1), v.name(num), 110, a.f10, FG if fresh else SUB)
             d.text((132, y + 1), ago(now - h) if h else "—", fill=SUB, font=a.f10)
             hp = n.get("hops")
             d.text((186, y + 1), "" if hp is None else ("直接" if hp == 0 else f"中継{hp}"), fill=CYAN if hp == 0 else SUB, font=a.f10)
-            if n.get("snr") is not None:
-                d.text((222, y + 1), f"SNR{n['snr']:.0f}", fill=SUB, font=a.f10)
+            m = self.far(num)
+            if a.sort == 2:
+                t, c = (G.meters(m), ACC) if m is not None else ("場所不明", NA)
+            elif self.rssi(n):
+                t, c = f"{n['rssi']}dBm", ACC if n["rssi"] > -100 else YEL
+            else:
+                t, c = (f"SNR{n['snr']:.0f}", SUB) if n.get("snr") is not None else ("", SUB)
+            d.text((222, y + 1), t, fill=c if fresh or a.sort == 2 else SUB, font=a.f10)
             lv = n.get("level")
             if lv:
                 t = "給電" if lv > 100 else f"{lv}%"
@@ -490,15 +676,18 @@ class CheckView(View):
             return
         for i, (k, ok, now, need) in enumerate(rules):
             y = Y0 + 2 + i * 18
-            c = OK if ok else WARN
-            d.polygon(hexpts(14, y + 8, 7), fill=tuple(x // 4 for x in c), outline=c)
+            c = OK if ok else BAD
+            if not ok:
+                d.rectangle((2, y - 1, LCD_W - 3, y + 16), fill=(52, 16, 24))
+            RD.dot(img, 14, y + 8, c, 6, glow=False)                       # 信号の灯り。色だけに頼らないよう印も重ねる
+            k_ = (10, 24, 14)
             if ok:
-                d.line((11, y + 8, 13, y + 11, 18, y + 5), fill=c, width=2)
+                d.line((11, y + 8, 13, y + 10, 17, y + 6), fill=k_, width=2)
             else:
-                d.line((11, y + 5, 17, y + 11), fill=c, width=2)
-                d.line((17, y + 5, 11, y + 11), fill=c, width=2)
+                d.line((12, y + 6, 16, y + 10), fill=FG, width=2)
+                d.line((16, y + 6, 12, y + 10), fill=FG, width=2)
             d.text((28, y), k, fill=FG, font=a.f12)
-            a.fit(d, (78, y), now, 130, a.f12, FG if ok else WARN)
+            a.fit(d, (78, y), now, 130, a.f12, FG if ok else BAD)
             d.text((214, y + 1), need, fill=FAINT, font=a.f10)
         y = Y0 + 96
         on = v.lora.tx_enabled
@@ -567,15 +756,16 @@ class LinkView(View):
             if i == self.sel:
                 d.rectangle((2, y, LCD_W - 3, y + 17), fill=ACC_DIM)
             cur = self.mgr.target == (k, addr)
-            d.polygon(hexpts(12, y + 8, 5), fill=ACC if cur else None, outline=ACC if cur else NA)
+            c = STATE_COL[self.dev.state()[0]] if cur else NA
+            d.polygon(hexpts(12, y + 8, 5), fill=c if cur else None, outline=c)
             a.fit(d, (24, y + 1), name, 110, a.f12, FG)
             a.fit(d, (140, y + 2), desc, LCD_W - 146, a.f10, SUB)
         a.fit(d, (6, Y1 - 15), "USB 給電中の電池は電圧からの目安。抜いて BLE なら正確", LCD_W - 12, a.f10, FAINT)
 
 
 class GpsView(View):
-    HELP = "↑↓:相手 ←→:広さ B:登録 V:座標 L:記録 T:テスト TAB:一覧"
-    HELP2 = "↑↓:相手 B:場所を登録 V:座標 L:記録 T:テスト TAB:図"
+    HELP = "↑↓相手 ←→広さ B:登録 V:座標 L:記録 T:試験 TAB:表 ENT:大"
+    HELP2 = "↑↓:相手 B:登録 V:座標 L:記録 T:テスト TAB:図 ENT:大"
     CX, CY, R = 71, 86, 62
 
     def __init__(self, app):
@@ -601,7 +791,10 @@ class GpsView(View):
         a, v, it = self.app, self.dev, self.items()
         if val in ("UP", "DOWN") and it:
             self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
+        elif val == "ENTER":
+            a.toggle_big()
         elif val == "TAB":
+            a.big = False
             self.table = not self.table
             self.help = self.HELP2 if self.table else self.HELP
         elif val in ("LEFT", "RIGHT") and not self.table:        # 自動 → せまい … 広い → 自動
@@ -753,7 +946,42 @@ class GpsView(View):
             t = G.meters(G.distance(me, sp[0])) if sp and me else "場所不明"
             d.text((LCD_W - 6 - a.f10.getlength(t), yy), t, fill=SUB if sp and me else NA, font=a.f10)
 
+    def draw_big(self, img, d):
+        """選んだ相手だけを大きく"""
+        a, v, now = self.app, self.dev, time.time()
+        st, word = v.gps_state(now)
+        g, it, live = v.gps, self.items(), st == "ok"
+        d.text((8, Y0 - 2), word, fill=STATE_COL[st], font=a.f16b)
+        if g and g["live"]:
+            t = (f"衛星{g['sats']}  " if live and g["sats"] else "") + ago(now - g["at"])
+            d.text((LCD_W - 8 - a.f12.getlength(t), Y0 + 1), t, fill=SUB, font=a.f12)
+        if not it:
+            d.text((14, Y0 + 60), "まだ誰も聞こえていません", fill=SUB, font=a.f14)
+            return
+        num, n = it[self.index(it)]
+        sp, (col, weak) = v.spot(num), self.look(n, now)
+        a.fit(d, (8, Y0 + 21), v.name(num), 220, a.f16b, FG)
+        t = ago(now - n["heard"]) if n.get("heard") else "—"
+        d.text((LCD_W - 8 - a.f12.getlength(t), Y0 + 24), t, fill=SUB, font=a.f12)
+        if sp and g:
+            m, deg = G.distance(g["pos"], sp[0]), G.bearing(g["pos"], sp[0])
+            a.fit(d, (8, Y0 + 40), ("約" if sp[1] else "") + G.meters(m), 196, a.f38b, (col if live else NA))
+            if m > 5:
+                x, y, r = 252, Y0 + 74, math.radians(deg)
+                d.ellipse((x - 27, y - 27, x + 27, y + 27), outline=(52, 60, 74), width=2)
+                d.polygon([(x + 23 * k * math.sin(r + w), y - 23 * k * math.cos(r + w)) for w, k in ((0, 1), (2.5, 0.9), (math.pi, 0.35), (-2.5, 0.9))], fill=col if live else NA)
+                d.text((x - a.f10b.getlength("N") / 2, y - 27 - 5), "N", fill=SUB, font=a.f10b)
+                t = G.way(deg)
+                d.text((x - a.f16b.getlength(t) / 2, Y0 + 104), t, fill=FG if live else SUB, font=a.f16b)
+        else:
+            d.text((8, Y0 + 50), "場所不明", fill=NA, font=a.f26b)
+        near = n.get("hops") in (0, None) and n.get("rssi")
+        t = f"{n['rssi']}dBm" + (" 弱い" if weak else "") if near else f"{n['hops']}回中継" if n.get("hops") else "直接はまだ"
+        a.fit(d, (8, Y0 + 90), t, 200, a.f26b, col if near else NA)
+
     def draw(self, img, d):
+        if self.app.big:
+            return self.draw_big(img, d)
         if not self.table:
             return self.draw_radar(img, d)
         a, v, now = self.app, self.dev, time.time()
@@ -820,6 +1048,9 @@ class App:
         self.fb, self.keys, self.dev, self.mgr, self.sim = fb, keys, dev, mgr, sim
         self.f10, self.f12, self.f14 = (find_font(s)[0] for s in (10, 12, 14))
         self.f11b, self.f10b, self.f16b, self.f22b = (find_font(s, bold=True)[0] for s in (11, 10, 16, 22))
+        self.f26b, self.f38b = (find_font(s, bold=True)[0] for s in (26, 38))
+        self.big = bool(load_json(CFG + "/ui.json", {}).get("big")) if not sim else False      # 大きい文字
+        self.sort = 0                                            # NODES の並び順
         self.honey = honeycomb_bg()
         self.hexes = {}
         self.sel, self.view, self.toast = 0, None, ("", 0)
@@ -837,6 +1068,11 @@ class App:
     # ---- 部品
     def say(self, msg, sec=2.5):
         self.toast = (msg, time.time() + sec)
+
+    def toggle_big(self):
+        self.big = not self.big
+        if not self.sim:
+            save_json(CFG + "/ui.json", {"big": self.big})
 
     def fit(self, d, xy, text, w, font, col):
         text = str(text).replace("\n", " ")
@@ -957,10 +1193,13 @@ class App:
                 x = gx1 - 2 - (now - t) / 300 * (gx1 - gx0 - 4)
                 h, col = {"dev": (7, ACC), "rx": (17, CYAN), "tx": (24, YEL)}[kind]
                 d.line((x, base, x, base - h), fill=col)
-        for i, (t, col) in enumerate((("応答", ACC), ("受信", CYAN), ("送信", YEL))):
-            x = gx0 + i * 42
+        pts = [(gx1 - 2 - (now - t) / 300 * (gx1 - gx0 - 4), gy1 - 2 - (min(max(q, -120), -70) + 120) / 50 * (gy1 - gy0 - 4)) for t, q in v.noises if now - t < 300]
+        if len(pts) > 1:                                         # 雑音: 上に行くほど強い
+            d.line(pts, fill=NOISE)
+        for i, (t, col) in enumerate((("応答", ACC), ("受信", CYAN), ("送信", YEL), ("雑音", NOISE))):
+            x = gx0 + i * 32
             d.rectangle((x, gy1 + 6, x + 3, gy1 + 11), fill=col)
-            d.text((x + 7, gy1 + 1), t, fill=SUB, font=self.f10)
+            d.text((x + 6, gy1 + 1), t, fill=SUB, font=self.f10)
         return img
 
     def move(self, a):

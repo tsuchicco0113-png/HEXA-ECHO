@@ -15,7 +15,7 @@ import hexaecho as H  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else None
 n_ok = n_ng = 0
-signal.alarm(240)                                   # 止まったら終わらせる
+signal.alarm(300)                                   # 止まったら終わらせる
 
 
 def t(name, cond, info=""):
@@ -437,6 +437,40 @@ press("6"); t("ペアリング済みも並ぶ", until(lambda: [x[2] for x in app
 os.makedirs(tmp + "/bin"); open(tmp + "/bin/bluetoothctl", "w").write("#!/bin/sh\necho 'Device F7:C7:40:AC:B7:98 GMCP_b798'\necho 'Device 11:22:33:44:55:66 My Keyboard'\n")
 os.chmod(tmp + "/bin/bluetoothctl", 0o755); os.environ["PATH"] = tmp + "/bin:" + os.environ["PATH"]
 t("Meshtastic らしい物だけ拾う", L.ble_paired() == [("F7:C7:40:AC:B7:98", "GMCP_b798")], L.ble_paired())
+
+# ---- v0.7: 画面
+def th(name, cond, info=""):
+    t(name, cond, info)
+
+
+cur[0].unplug(); cur[0] = F.FakeTEcho(); cur[0].start(); until(lambda: dev.ready and dev.who == "T-Echo", 8)
+app.view, app.toast, app.paired = None, ("", 0), lambda: []
+now = time.time()
+dev.noises.clear(); dev.noises.extend((now - 3500 + i * 30, -106 + (i * 7) % 9 + (30 if 60 < i < 72 else 0)) for i in range(116))
+press("1", "n"); th("雑音の画面", type(app.view) is H.NoiseView); snap("noise"); press("ESC")
+press("ENTER"); th("大きい文字", app.big); snap("status_big"); press("ESC"); snap("home_noise")
+dev.messages.clear()
+for i, (src, tx) in enumerate(((F.P1, "おはよう"), (F.C6L, "基地局です"), (F.P1, "雪がつもった"))):
+    cur[0].pkt(src, 1, tx.encode()); until(lambda: len(dev.messages) == i + 1)
+press("2"); snap("inbox_new"); th("新着を覚える", len(app.view.fresh) == 3 and dev.unread == 0)
+press("DOWN"); m_ = app.view.at; cur[0].pkt(F.C6L, 1, "割り込み".encode()); until(lambda: len(dev.messages) == 4); app.frame()
+th("届いても選んだ文がずれない", app.view.items()[app.view.sel] is m_ and app.view.sel == 2)
+press("TAB"); snap("inbox_people"); g_ = app.view.groups()
+th("相手ごと", [(x[0], x[3], x[4]) for x in g_] == [(F.C6L, 2, 2), (F.P1, 2, 2)], g_)
+press("DOWN", "ENTER"); th("相手でしぼる", app.view.who == F.P1 and [m["text"] for m in app.view.items()] == ["雪がつもった", "おはよう"])
+press("ESC"); th("ESC で相手の一覧へ", app.view and app.view.people); press("ESC"); th("もう一度でホーム", app.view is None)
+press("2"); th("開き直せば新着の印は消える", not app.view.fresh); press("ESC")
+app.draft.set(""); press("3"); app.draft.set("a" * 20); snap("send_short"); app.draft.set("あ" * 40); snap("send_long"); app.draft.set(""); press("ESC")
+dev.lora and th("0.4秒の境目", dev.airtime(20) < 400 or dev.signed, dev.airtime(20))
+dev.nodes[F.P1].update(rssi=-95, hops=0, heard=now - 3000); dev.nodes[F.C6L].update(rssi=-60, hops=0, heard=now - 4000)
+dev.nodes[0x99] = {"name": "中継の人", "rssi": -30, "hops": 2, "heard": now, "snr": 9.0}
+dev.spots.d = {F.P1: (35.6838, 139.7705), F.C6L: (35.70, 139.7654)}; cur[0].position(*HERE, 40, sats=8, kmh=0); until(lambda: dev.here())
+press("4"); o_ = []
+for i in range(3):
+    o_.append([k for k, _ in app.view.items()]); snap(f"nodes{i}") if i else None; press("s")
+th("並び替え", o_ == [[0x99, F.P1, F.C6L], [F.C6L, F.P1, 0x99], [F.P1, F.C6L, 0x99]] and app.sort == 0, o_); press("ESC")
+press("7"); app.view.pick = F.P1; snap("gps_big"); press("ENTER"); th("大きい文字を戻す", not app.big); press("ESC")
+dev.lora = P.Lora(F.lora(slot=0, dbm=10)); press("5"); snap("check_lamp"); press("ESC"); dev.lora = P.Lora(F.lora()); dev.spots.d = {}
 
 # 二重起動
 import subprocess  # noqa: E402
