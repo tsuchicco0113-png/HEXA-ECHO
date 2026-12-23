@@ -14,6 +14,7 @@ import termios
 import threading
 import time
 
+import he_gps as G
 import he_proto as P
 
 HEARTBEAT_SEC = 10                 # この間隔で声をかける。生きていれば queueStatus が返る
@@ -101,6 +102,7 @@ class Device:
         self.alarm = ""
         self.off_req = 0.0                                # 電源を切る指示を出した時刻
         self.powered_off = False
+        self.track, self.spots = G.Track(), G.Spots()
         self.reset()
         self.load()
 
@@ -114,6 +116,8 @@ class Device:
         self.level = self.volt = self.uptime = self.ch_util = self.air_util = None
         self.stats = {}
         self.metrics_at = 0.0
+        self.gps = None                                   # 自分の位置 {"pos","alt","sats","pdop","at","live"}
+        self.gps_mode, self.gps_fixed, self.gps_sats = None, False, True   # gps_sats: 位置に衛星数が付く設定か
 
     # ---- 保存
     def load(self):
@@ -239,6 +243,9 @@ class Device:
     def _config(self, d, now):
         if 6 in d:
             self.lora = P.Lora(d[6])
+        if 2 in d:
+            c = P.parse(d[2])
+            self.gps_mode, self.gps_fixed, self.gps_sats = c.get(13, 0), bool(c.get(3)), bool(c.get(7, 0) & 32)
 
     def _channel(self, d, now):
         s = P.parse(d.get(2, b""))
@@ -258,12 +265,65 @@ class Device:
         if 2 in d:
             self._user(num, P.parse(d[2]))
         n["heard"] = max(d.get(5, 0), n.get("heard", 0))
+        if 3 in d:
+            self._position(num, P.parse(d[3]), now, live=False)
         if 4 in d:
             n["snr"] = P.f32(d[4])
         if 9 in d:
             n["hops"] = d[9]
         if 6 in d:
             self._metrics(num, P.parse(d[6]), now if num == self.my else n["heard"], live=False)
+
+    def _position(self, num, p, now, live=True):
+        lat, lon = P.i32(p.get(1, 0)), P.i32(p.get(2, 0))
+        if not lat and not lon or abs(lat) > 900000000 or abs(lon) > 1800000000:
+            return
+        pos = (lat / 1e7, lon / 1e7)
+        if num == self.my:
+            # 測位を失うと、T-Echo は前回の位置を 衛星0 のまま送り続ける。それを「測位OK」と数えない
+            if live and self.gps_sats and not p.get(19) and not self.gps_fixed:
+                live = False
+                if self.gps and self.gps["live"] and not self.gps["lost"]:
+                    self.gps["lost"] = True
+                    self.log("warn", "GPS が衛星を見失いました")
+            if live or not (self.gps and self.gps["live"]):      # 保存されていた位置で、いまの測位を上書きしない
+                if live and not (self.gps and self.gps["live"] and not self.gps["lost"]):
+                    self.log("ok", "GPS が測位しました")
+                self.gps = {"pos": pos, "alt": P.i32(p.get(3)), "sats": p.get(19, 0), "pdop": p.get(11, 0) / 100,
+                            "at": now if live else (p.get(4) or None), "live": live, "lost": False}
+        else:
+            self.nodes.setdefault(num, {})["pos"] = {"pos": pos, "alt": P.i32(p.get(3)), "err": G.coarse(p.get(23, 0)), "at": p.get(4) or None}
+
+    def gps_state(self, now=None):
+        """(種類, 言葉)。種類は state() と同じ色分け"""
+        now = now or time.time()
+        if self.state(now)[0] not in ("ok", "wait") or not self.ready:
+            return "off", "—"
+        if self.gps_fixed:
+            return "ok", "固定位置"
+        if self.gps_mode == 2:
+            return "off", "GPS なし"
+        if self.gps_mode == 0:
+            return "off", "GPS オフ"
+        if self.gps and self.gps["live"] and self.gps["lost"]:
+            return "wait", "見失った"
+        if self.gps and self.gps["live"]:
+            return ("ok", "測位OK") if now - self.gps["at"] <= G.LIVE else ("dead", "途切れた")
+        return "wait", "測位待ち"
+
+    def here(self, now=None):
+        """いま信用できる自分の位置 (緯度経度, 古さ秒)。無ければ None"""
+        now = now or time.time()
+        if self.gps and self.gps["live"] and not self.gps["lost"] and now - self.gps["at"] <= G.FRESH:
+            return self.gps["pos"], now - self.gps["at"]
+        return None
+
+    def spot(self, num):
+        """相手の場所 ((緯度, 経度), ずれの目安m, 手で決めたか)。無ければ None"""
+        if num in self.spots.d:
+            return self.spots.d[num], 0, True
+        p = self.nodes.get(num, {}).get("pos")
+        return (p["pos"], p["err"], False) if p else None
 
     def charge_est(self):
         """USB 給電中はファームが%の代わりに 101 を返すので、電圧から見積もる。充電中は電圧が上がり、多めに出る"""
@@ -320,6 +380,12 @@ class Device:
                 n["rssi"], n["snr"] = rssi, snr
                 if d.get(15):
                     n["hops"] = max(d[15] - d.get(9, 0), 0)
+                me = self.here(now)
+                if self.track.on and me and rssi:
+                    sp = self.spot(src)
+                    inner = P.parse(d[4]).get(1, 0) if 4 in d else -1
+                    self.track.rx(now, src, self.name(src), inner, max(d[15] - d.get(9, 0), 0) if d.get(15) else None, me[0], me[1],
+                                  rssi, snr, self.lora.sf if self.lora else 0, sp[0] if sp and sp[1] < 50 else None)
         if 4 not in d:
             return
         data = P.parse(d[4])
@@ -332,6 +398,8 @@ class Device:
             self.unread += 1
             self.log("rx", f"{self.name(src)}: {P.text(body)}")
             self.save()
+        elif port == P.PORT_POSITION:
+            self._position(self.my if mine else src, P.parse(body), now)
         elif port == P.PORT_NODEINFO:
             self._user(src, P.parse(body))
         elif port == P.PORT_TELEMETRY:

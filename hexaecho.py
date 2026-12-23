@@ -15,12 +15,13 @@ import urllib.request
 
 from PIL import Image, ImageDraw
 
+import he_gps as G
 import he_kana
 import he_link as L
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -36,7 +37,8 @@ TEST_N, TEST_GAP = 3, 20             # テスト送信: 何通を何秒おきに
 PHRASES = ["ただいま", "もうすぐ帰るね", "ごはんだよ", "おやすみ", "テストです", "了解"]
 
 MODS = [("status", "STATUS", "稼働状態をくわしく"), ("inbox", "INBOX", "届いた文を読む"), ("send", "SEND", "文を打って送る"),
-        ("nodes", "NODES", "聞こえた相手の一覧"), ("check", "CHECK", "送信の条件と設定"), ("link", "LINK", "T-Echo とのつなぎ方")]
+        ("nodes", "NODES", "聞こえた相手の一覧"), ("check", "CHECK", "送信の条件と設定"), ("link", "LINK", "T-Echo とのつなぎ方"),
+        ("gps", "GPS", "測位・距離・記録")]
 
 
 def ago(sec):
@@ -487,12 +489,109 @@ class LinkView(View):
         a.fit(d, (6, Y1 - 15), "USB 給電中の電池は電圧からの目安。抜いて BLE なら正確", LCD_W - 12, a.f10, FAINT)
 
 
-VIEWS = {"status": StatusView, "inbox": InboxView, "send": SendView, "nodes": NodesView, "check": CheckView, "link": LinkView}
+class GpsView(View):
+    help = "↑↓:相手 B:場所を登録 V:座標 L:記録 T:テスト ESC:戻る"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.pick, self.show = None, False                   # 座標は押した時だけ出す (写真に家の場所が写らないように)
+
+    def items(self):
+        v = self.dev
+        it = [(k, n) for k, n in v.nodes.items() if k != v.my]
+        return sorted(it, key=lambda x: (v.spot(x[0]) is None, -(x[1].get("heard") or 0)))
+
+    def status(self):
+        k = self.dev.track
+        if self.app.test:
+            return f"テスト{self.app.test['tag']} {self.app.test['n']}/{TEST_N}"
+        return (f"記録できません: {k.err}" if k.err else f"● 記録中 {k.count}件") if k.on else "記録オフ"
+
+    def index(self, it):
+        return next((i for i, x in enumerate(it) if x[0] == self.pick), 0)
+
+    def key(self, kind, val):
+        a, v, it = self.app, self.dev, self.items()
+        if val in ("UP", "DOWN") and it:
+            self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
+        elif val in ("v", "V"):
+            self.show = not self.show
+        elif val in ("t", "T"):
+            a.toggle_test()
+        elif val in ("l", "L"):
+            a.toggle_track()
+        elif val in ("b", "B") and it:
+            num = it[self.index(it)][0]
+            self.pick, me = num, v.here()
+            if num in v.spots.d:
+                if a.ask(f"{v.name(num)[:14]} の登録を消しますか?", "登録した場所を忘れます"):
+                    a.set_spot(num, None)
+            elif not me:
+                a.say("測位できてから、相手のいる場所で押してください", 4)
+            elif a.ask(f"{v.name(num)[:14]} はここですか?", "いまいる所を、この相手の場所として覚えます", "電波には出しません"):
+                me = v.here()
+                a.set_spot(num, me[0]) if me else a.say("測位が途切れました")
+        return super().key(kind, val)
+
+    def draw(self, img, d):
+        a, v, now = self.app, self.dev, time.time()
+        st, word = v.gps_state(now)
+        g, c = v.gps, STATE_COL[st]
+        d.rounded_rectangle((4, Y0, 156, Y0 + 38), 6, fill=(16, 19, 27), outline=c)
+        d.text((12, Y0 + 1), word, fill=c, font=a.f16b)
+        if g and g["live"] and g["lost"]:
+            t = "最後に測位 " + ago(now - g["at"])
+        elif g and g["live"]:
+            t = "  ".join(x for x in (f"衛星{g['sats']}" if g["sats"] else "", f"PDOP{g['pdop']:.1f}" if g["pdop"] else "", ago(now - g["at"])) if x)
+        else:
+            t = {"wait": "空の見える所で数分", "ok": ""}.get(st, "T-Echo の設定で変えられます" if v.gps_mode == 0 and v.ready else "")
+        a.fit(d, (12, Y0 + 21), t, 140, a.f10, SUB)
+        d.rounded_rectangle((162, Y0, LCD_W - 5, Y0 + 38), 6, fill=(16, 19, 27), outline=(34, 40, 52))
+        live = st == "ok"
+        if not g:
+            d.text((170, Y0 + 12), "位置はまだありません", fill=NA, font=a.f10)
+        else:
+            d.text((170, Y0 + 3), ("高さ " + (f"{g['alt']}m" if g["alt"] is not None else "—")) + ("" if live else "  (前回の位置)"),
+                   fill=FG if live else SUB, font=a.f10)
+            t = f"{g['pos'][0]:.5f}, {g['pos'][1]:.5f}" if self.show else "座標は V で出す"
+            a.fit(d, (170, Y0 + 20), t, 140, a.f10, (FG if live else SUB) if self.show else FAINT)
+        it = self.items()
+        if not it:
+            d.text((14, Y0 + 60), "まだ誰も聞こえていません", fill=SUB, font=a.f12)
+        cur = self.index(it)
+        top = max(0, min(cur - 3, len(it) - 5))
+        for i, (num, n) in enumerate(it[top:top + 5]):
+            y = Y0 + 43 + i * 16
+            if top + i == cur:
+                d.rectangle((2, y, LCD_W - 3, y + 15), fill=ACC_DIM)
+            sp = v.spot(num)
+            a.fit(d, (6, y + 1), v.name(num), 88, a.f10, FG)
+            if sp and g:
+                m, deg = G.distance(g["pos"], sp[0]), G.bearing(g["pos"], sp[0])
+                col = SUB if not live else ACC if sp[2] or not sp[1] else WARN
+                d.text((98, y + 1), G.meters(m), fill=col, font=a.f10b)
+                if m > 5:
+                    x, yy, r = 154, y + 8, math.radians(deg)
+                    d.polygon([(x + 6 * math.sin(r + w) * k, yy - 6 * math.cos(r + w) * k) for w, k in ((0, 1), (2.5, 0.9), (math.pi, 0.3), (-2.5, 0.9))], fill=col)
+                    d.text((164, y + 1), G.way(deg), fill=SUB, font=a.f10)
+                t = "登録" if sp[2] else f"±{G.meters(sp[1])}" if sp[1] else ""
+                a.fit(d, (190, y + 1), t, 44, a.f10, FAINT)
+            else:
+                d.text((98, y + 1), "場所不明 (B で登録)" if g else "場所不明", fill=NA, font=a.f10)
+            if n.get("rssi") and n.get("hops") in (0, None):
+                t = f"{n['rssi']}dBm"
+                d.text((LCD_W - 40 - a.f10.getlength(t), y + 1), t, fill=CYAN, font=a.f10)
+            h = n.get("heard") or 0
+            t = ago(now - h).replace("前", "") if h else "—"
+            d.text((LCD_W - 6 - a.f10.getlength(t), y + 1), t, fill=FAINT, font=a.f10)
+
+
+VIEWS = {"status": StatusView, "inbox": InboxView, "send": SendView, "nodes": NodesView, "check": CheckView, "link": LinkView, "gps": GpsView}
 
 
 # ================================================================ 本体
 class App:
-    POS = [(27, 46), (75, 46), (123, 46), (51, 86), (99, 86), (147, 86)]
+    POS = [(24, 46), (66, 46), (108, 46), (150, 46), (45, 85), (87, 85), (129, 85)]
     R = 24
 
     def __init__(self, fb, keys, dev, mgr, sim=False):
@@ -591,14 +690,15 @@ class App:
         return self.hexes[self.sel].copy()
 
     def labels(self):
-        v = self.dev
+        v, now = self.dev, time.time()
         st, word, _ = v.state()
         r = v.rules()
         heard = sum(1 for k, n in v.nodes.items() if k != v.my and time.time() - (n.get("heard") or 0) < 7200)
         return [(word, STATE_COL[st]), (f"未読{v.unread}", ACC) if v.unread else (f"{len(v.messages)}件", SUB),
                 ("OK", ACC) if v.tx_block() is None else ("不可", NA), (f"{heard}台", ACC if heard else NA),
                 ("—", NA) if r is None else (("合格", ACC) if L.all_ok(r) else (f"{sum(not x[1] for x in r)}件違う", WARN)),
-                (v.link_name.split(" ")[0] if v.link == "接続" else "なし", ACC if v.link == "接続" else NA)]
+                (v.link_name.split(" ")[0] if v.link == "接続" else "なし", ACC if v.link == "接続" else NA),
+                ("● 記録", BAD) if v.track.on else (v.gps_state(now)[1].replace("GPS ", ""), STATE_COL[v.gps_state(now)[0]])]
 
     def draw_home(self):
         v, now = self.dev, time.time()
@@ -639,13 +739,14 @@ class App:
         return img
 
     def move(self, a):
-        r, c = divmod(self.sel, 3)
+        r, c = divmod(self.sel, 4)                             # 上に4つ、下に3つ
+        n = 3 if r else 4
         if a in ("LEFT", "RIGHT"):
-            self.sel = r * 3 + (c + (1 if a == "RIGHT" else -1)) % 3
+            self.sel = r * 4 + (c + (1 if a == "RIGHT" else -1)) % n
         elif a in ("UP", "DOWN"):
-            self.sel = (1 - r) * 3 + c
+            self.sel = c if r else 4 + min(c, 2)
         elif a == "TAB":
-            self.sel = (self.sel + 1) % 6
+            self.sel = (self.sel + 1) % 7
 
     # ---- 全体
     def frame(self):
@@ -681,7 +782,7 @@ class App:
         x = 5 + self.f11b.getlength(title) + 8
         self.fit(d, (max(x, right - self.f10.getlength(t)), 3), t, right - x, self.f10, SUB)
         d.rectangle((0, LCD_H - BOT_H, LCD_W, LCD_H), fill=(0, 0, 0))
-        self.fit(d, (4, LCD_H - BOT_H + 2), v.help if v is not None else "FXZC:選ぶ  1-6:直接  ENTER:開く  ESC:終了", LCD_W - 8, self.f10,
+        self.fit(d, (4, LCD_H - BOT_H + 2), v.help if v is not None else "FXZC:選ぶ  1-7:直接  ENTER:開く  ESC:終了", LCD_W - 8, self.f10,
                  (210, 210, 210))
         msg, until = self.toast
         if msg and time.time() < until:
@@ -743,12 +844,34 @@ class App:
             self.test = None
             self.say(f"テスト送信を止めました: {why}", 5)
             return
+        me = self.dev.here(now)
+        if me:
+            self.dev.track.tx(now, f"テスト{q['tag']}{q['n'] + 1}", *me)
         q["n"], q["next"] = q["n"] + 1, now + TEST_GAP
         if q["n"] >= TEST_N:
             self.test = None
             self.say(f"テスト{q['tag']} を{TEST_N}通 渡しました。相手の RSSI を見てください", 5)
         else:
             self.say(f"テスト{q['tag']}{q['n']} を渡しました ({q['n']}/{TEST_N})")
+
+    # ---- 位置
+    def toggle_track(self):
+        k = self.dev.track
+        if k.on:
+            k.on = False
+            self.say(f"記録を止めました ({k.count}件)")
+        elif self.ask("位置と RSSI を記録しますか?", "聞こえた電波を、いた場所と一緒に残します", "CardputerZero の中だけ。電波には出しません"):
+            k.on, k.count, k.err = True, 0, ""
+            self.say("記録を始めました。測位している間だけ残ります", 4)
+        if not self.sim:
+            save_json(CFG + "/gps.json", {"track": k.on})
+
+    def set_spot(self, num, pos):
+        try:
+            self.dev.spots.set(num, pos)
+            self.say(f"{self.dev.name(num)} の場所を{'登録しました' if pos else '消しました'}")
+        except OSError as e:
+            self.say(f"保存できません: {e.strerror}", 4)
 
     def power_off(self):
         if self.dev.state()[0] != "ok":
@@ -778,7 +901,7 @@ class App:
             self.open(MODS[self.sel][0])
         elif kind == "ACT":
             self.move(val)
-        elif val in "123456":
+        elif val in "1234567":
             self.open(MODS[int(val) - 1][0])
         return None
 
@@ -840,6 +963,8 @@ def main():
     target = (("usb", a.port) if a.port else ("ble", a.ble) if a.ble else
               (ln["kind"], ln.get("addr")) if ln.get("kind") in ("auto", "usb", "ble") else ("auto", None))
     dev = L.Device(DATA + "/messages.json")
+    dev.track, dev.spots = G.Track(DATA + "/track"), G.Spots(CFG + "/spots.json")
+    dev.track.on = bool(load_json(CFG + "/gps.json", {}).get("track"))
     mgr = L.Manager(dev, target)
     keys = Keys(find_keyboard(), debug=a.debug_keys)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))

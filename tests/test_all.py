@@ -15,7 +15,7 @@ import hexaecho as H  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else None
 n_ok = n_ng = 0
-signal.alarm(150)                                   # 止まったら終わらせる
+signal.alarm(200)                                   # 止まったら終わらせる
 
 
 def t(name, cond, info=""):
@@ -273,6 +273,62 @@ cur[0] = F.FakeTEcho(); cur[0].start(); until(lambda: dev.ready, 8)
 app.view = None
 d2 = L.Device(tmp + "/m.json")
 t("文は保存される", len(d2.messages) == len(dev.messages) and len(d2.messages) >= 2)
+
+# ---- GPS (座標は実在の場所と関係のない、東京駅のあたり)
+import he_gps as G  # noqa: E402
+HERE, NORTH = (35.6812, 139.7671), (35.6902, 139.7671)
+t("距離と方角", abs(G.distance(HERE, NORTH) - 1000.8) < 2 and G.way(G.bearing(HERE, NORTH)) == "北" and G.way(G.bearing(NORTH, HERE)) == "南"
+  and [G.way(x) for x in (359, 22, 23, 90, 225, 337)] == ["北", "北", "北東", "東", "南西", "北西"])
+t("粗い位置の目安", G.coarse(32) == 0 and 300 < G.coarse(16) < 400, G.coarse(16))
+tr = tmp + "/track"
+dev.track, dev.spots = G.Track(tr), G.Spots(tmp + "/spots.json")
+app.view, app.toast = None, ("", 0)
+press("7")
+t("GPS: 測位前", dev.gps_state()[1] == "測位待ち" and dev.here() is None, dev.gps_state()); snap("gps_wait")
+press("b"); t("測位前は場所を登録しない", not dev.spots.d and "測位" in app.toast[0])
+cur[0].position(*HERE, 180, sats=0); time.sleep(0.2)
+t("保存された位置は 測位OK にしない", dev.gps_state()[1] == "測位待ち" and dev.gps and dev.here() is None)
+cur[0].position(*HERE, 182, sats=9)
+t("GPS: 測位OK", until(lambda: dev.gps_state()[1] == "測位OK") and dev.gps["sats"] == 9 and dev.gps["alt"] == 182 and dev.here())
+cur[0].position(*NORTH, 90, src=F.P1, bits=16)
+t("相手の粗い位置", until(lambda: dev.spot(F.P1)) and 300 < dev.spot(F.P1)[1] < 400)
+app.toast = ("", 0); snap("gps_hidden"); press("v"); snap("gps_shown"); press("v")
+cur[0].pkt(F.P1, P.PORT_TEXT, "記録前"); time.sleep(0.2)
+t("記録は頼むまで残さない", not os.path.exists(tr))
+Keys.q = [("ACT", "ESC")]; press("l"); t("記録: やめるなら始めない", not dev.track.on)
+Keys.q = [("ACT", "ENTER")]; press("l"); t("記録を始める", dev.track.on)
+app.view.pick = F.P1
+Keys.q = [("ACT", "ENTER")]; press("b")
+t("いまの場所を相手の場所に", dev.spot(F.P1)[2] and G.distance(dev.spot(F.P1)[0], HERE) < 1 and G.Spots(tmp + "/spots.json").d == dev.spots.d)
+cur[0].position(35.6812, 139.7771, 60, sats=7); until(lambda: dev.gps["sats"] == 7)
+cur[0].pkt(F.P1, P.PORT_TEXT, "きこえた", rssi=-88, snr=5.5); cur[0].pkt(F.C6L, P.PORT_TEXT, "中継", rssi=-90, hop=(3, 2))
+t("記録される", until(lambda: dev.track.count == 2), (dev.track.count, dev.track.err))
+app.toast = ("", 0); snap("gps_rec")
+fs = sorted(os.listdir(tr)); body = open(tr + "/" + [f for f in fs if f"{F.P1:08x}" in f][0], encoding="utf-8").read()
+ln = body.splitlines(); row = dict(zip(ln[0].split(","), ln[-1].split(",")))
+t("相手ごとのファイル", len(fs) == 2 and ln[1].startswith("# base,35.6812"), fs)
+t("中身", row["node"] == f"!{F.P1:08x}" and row["direct"] == "1" and row["rssi"] == "-88" and row["loc"] == "位置" and row["lon"].startswith("139.7771")
+  and 890 < float(row["dist"]) < 920 and "きこえた" not in body, row)
+t("自分だけ読める", os.stat(tr + "/" + fs[0]).st_mode & 0o77 == 0 and os.stat(tr).st_mode & 0o77 == 0)
+H.TEST_GAP = 0.5
+Keys.q = [("ACT", "ENTER")]; press("t")
+t("GPS 画面からテスト送信", until(lambda: (app.tick(), app.test is None)[1], 12))
+H.TEST_GAP = 20
+txf = [f for f in os.listdir(tr) if f.endswith("_tx.csv")]
+t("送った場所も残る", txf and len(open(tr + "/" + txf[0], encoding="utf-8").read().splitlines()) == 4)
+c0 = dev.track.count
+cur[0].position(35.6812, 139.7771, 60, sats=0)
+t("見失ったら分かる", until(lambda: dev.gps_state()[1] == "見失った") and dev.here() is None)
+cur[0].pkt(F.P1, P.PORT_TEXT, "x"); time.sleep(0.2)
+t("測位していない時は残さない", dev.track.count == c0); app.toast = ("", 0); snap("gps_lost")
+press("l"); t("記録を止める", not dev.track.on)
+Keys.q = [("ACT", "ENTER")]; app.view.pick = F.P1; press("b"); t("登録を消す", not dev.spots.d)
+dev.gps_mode = 0; t("GPS オフ", dev.gps_state()[1] == "GPS オフ"); dev.gps_mode = 2; t("GPS なし", dev.gps_state()[1] == "GPS なし"); dev.gps_mode = 1
+press("ESC"); app.sel = 0; seen = set()
+for _ in range(7):
+    press("TAB"); seen.add(app.sel)
+press("RIGHT", "RIGHT", "RIGHT", "RIGHT"); a_ = app.sel; press("DOWN"); b_ = app.sel; press("UP")
+t("ホームの7つを行き来", len(seen) == 7 and a_ == 0 and b_ == 4 and app.sel == 0, (seen, a_, b_, app.sel))
 
 # 描くのにかかる時間
 t0 = time.time()

@@ -28,6 +28,8 @@ class FakeTEcho(threading.Thread):
         self.mute, self.got, self.up, self.beats = False, [], 93600, 0
         self.df = P.Deframer()
         self.alive, self.noise, self.asked = True, -104, 0
+        self.poscfg = P.enc(7, 811) + P.enc(13, 1)
+        self.saved = {}                                      # NodeInfo に入る、保存済みの位置
 
     def tx(self, num, body):
         if not self.mute:
@@ -42,6 +44,15 @@ class FakeTEcho(threading.Thread):
         return (P.enc(1, self.level) + P.enc(2, 3.54 if self.level > 100 else 3.96, "f") + P.enc(3, 2.4, "f") + P.enc(4, 0.3, "f") +
                 P.enc(5, self.up))
 
+    @staticmethod
+    def posb(lat, lon, alt=None, sats=0, bits=32):
+        x = lambda v: round(v * 1e7) & 0xFFFFFFFF
+        return (P.enc(1, x(lat), "x") + P.enc(2, x(lon), "x") + (P.enc(3, alt) if alt is not None else b"") + P.enc(4, int(time.time()), "x") +
+                (P.enc(11, 180) + P.enc(19, sats) if sats else b"") + P.enc(23, bits))
+
+    def position(self, *a, src=ME, **k):
+        self.pkt(src, P.PORT_POSITION, self.posb(*a, **k))
+
     def telemetry(self):
         self.pkt(ME, P.PORT_TELEMETRY, P.enc(2, self.metrics()))
 
@@ -55,10 +66,11 @@ class FakeTEcho(threading.Thread):
         for num, nm, sh, hw, ago_, hops, lv in ((ME, "Gomaco T-Echo", "GMCE", 7, 0, 0, self.level), (P1, "HEXA P1 屋根", "HP1", 95, 240, 0, 101),
                                                 (C6L, "HEXA C6L 基地局", "C6L", 111, 5400, 1, 101)):
             b = P.enc(1, num) + P.enc(2, P.enc(2, nm) + P.enc(3, sh) + P.enc(5, hw)) + P.enc(4, 7.5, "f") + P.enc(5, now - ago_, "x")
-            self.tx(4, b + P.enc(6, self.metrics() if num == ME else P.enc(1, lv)) + P.enc(9, hops))
+            self.tx(4, b + P.enc(6, self.metrics() if num == ME else P.enc(1, lv)) + P.enc(9, hops) + (P.enc(3, self.saved[num]) if num in self.saved else b""))
         self.tx(10, P.enc(1, 0) + P.enc(2, P.enc(2, b"\x01")) + P.enc(3, 1))
         self.tx(10, P.enc(1, 1) + P.enc(2, P.enc(2, b"k" * 16) + P.enc(3, "HEXA-RADIO")) + P.enc(3, 2))
         self.tx(5, P.enc(6, self.lora))
+        self.tx(5, P.enc(2, self.poscfg))
         self.tx(7, b"") if False else (None if self.mute else os.write(self.m, P.frame(P.enc(7, nonce))))
         self.telemetry()
         self.stats()
