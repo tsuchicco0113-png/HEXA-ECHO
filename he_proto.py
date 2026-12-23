@@ -150,8 +150,10 @@ def want_config(nonce):
     return enc(3, nonce)
 
 
-def heartbeat():
-    return enc(7, b"")
+def heartbeat(n=0):
+    """生存確認。Bluetooth では、直前と同じ中身の書き込みは機器が捨てるので、番号を変える。
+    番号 1 は「自己紹介を電波に出す」合図なので使わない"""
+    return enc(7, enc(1, 2 + n % 1000))
 
 
 def packet(to, port, payload, pid, channel=0, want_ack=False, want_response=False, hop_limit=3):

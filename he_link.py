@@ -25,6 +25,8 @@ SEND_GAP = 5                       # 続けて送る時の最短の間隔
 MAX_TEXT = 200                     # 1通の上限 (バイト)。Field Lab と同じ
 MSG_KEEP = 300
 STATS_SEC = 30                     # 雑音と送受信数を聞く間隔 (放っておくと T-Echo は15分おきにしか知らせない)
+ASK_SEC = 15                       # 設定を読んでいる途中で、これだけ何も届かなければ聞き直す
+WRITE_SEC = 20                     # Bluetooth の書き込み1回の待ち時間
 OFF_SEC = 40                       # 電源を切る指示から、これだけ待っても返事が続けば失敗とみなす
 LBT_DBM = -80                      # 送る直前にこれ以上の電波や雑音があると、T-Echo は空くまで待つ (ファームの定数)
 
@@ -241,6 +243,7 @@ class Device:
                 if not self.ready:
                     self.log("ok", f"設定を読みました ({self.fw or '版不明'})")
                 self.ready = True
+                self.link_msg = ""
             if fr.get(8):
                 self.reboots += 1
                 self.log("warn", f"{self.who} が再起動しました")
@@ -551,7 +554,7 @@ class BleLink:
         self.loop = asyncio.new_event_loop()
         self.th = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.th.start()
-        self.client = None
+        self.client, self.tasks = None, set()
         try:
             self._run(self._open(addr), 60)
         except BaseException:
@@ -580,7 +583,12 @@ class BleLink:
                 if how is str:
                     raise OSError(errno.EHOSTUNREACH, f"見つかりません。スマホが接続中か、離れています ({type(why).__name__})") from e
         self.err = None                                        # 1回目の失敗で付いた「切れました」を消す
-        await self.client.start_notify(BLE_NUM, lambda *_: self.loop.create_task(self._drain()))
+        await self.client.start_notify(BLE_NUM, lambda *_: self._later())
+
+    def _later(self):
+        t = self.loop.create_task(self._drain())
+        self.tasks.add(t)                                      # 持っておかないと、途中で片付けられることがある
+        t.add_done_callback(self.tasks.discard)
 
     async def _drain(self):
         try:
@@ -595,10 +603,10 @@ class BleLink:
 
     async def _write(self, payload):
         await self.client.write_gatt_char(BLE_TO, payload, response=True)
-        await self._drain()
+        self._later()                   # 読むのは別に進める。ノードが多いと1分ほどかかる
 
     def write(self, payload):
-        self._run(self._write(payload), 20)
+        self._run(self._write(payload), WRITE_SEC)
 
     def read(self, timeout):
         out = []
@@ -643,15 +651,16 @@ class Manager(threading.Thread):
         self.stop_ev = threading.Event()
         self.kick = threading.Event()
         self.lnk = None
+        self.why = ""                                    # 前回切れた理由
 
     def retarget(self, kind, addr):
-        self.target = (kind, addr)
+        self.target, self.why = (kind, addr), ""
         self.kick.set()
 
     def _open(self):
         kind, addr = self.target
         if kind == "ble":
-            self.dev.link_msg = "Bluetooth でつないでいます"
+            self.dev.link_msg = "BLE でつないでいます" + (f" (前回: {self.why})" if self.why else "")
             return BleLink(addr), addr
         ports = self.ports()
         if kind == "usb":
@@ -676,7 +685,9 @@ class Manager(threading.Thread):
                        errno.EIO: "USB が外れました"}.get(e.errno) or e.strerror or str(e)
             except Exception as e:                              # bleak の例外など。落とさず出して再試行
                 why = str(e) or type(e).__name__
-            was = self.dev.link == "接続"
+            was, self.why = self.dev.link == "接続", why
+            if why and not self.stop_ev.is_set():
+                print(f"{time.strftime('%F %T')} {self.target[0]} {'切断' if was else '接続できず'}: {why}", flush=True)
             gone = was and self.dev.off_req and time.time() - self.dev.off_req < OFF_SEC
             if self.lnk:
                 self.lnk.close()
@@ -705,6 +716,7 @@ class Manager(threading.Thread):
             self.out.get_nowait()
         opened = next_beat = asked = time.time()
         next_beat += HEARTBEAT_SEC
+        beat = 0
         next_stats = opened + STATS_SEC
         self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
         while not self.stop_ev.is_set() and not self.kick.is_set():
@@ -717,16 +729,17 @@ class Manager(threading.Thread):
                     self.out.put((at, payload))
                     break
                 self.lnk.write(payload)
-            if now >= next_beat:
+            if now >= next_beat and (d.ready or self.lnk.kind == "USB"):      # BLE は設定を読み終えるまで割り込まない
                 next_beat = now + HEARTBEAT_SEC
-                self.lnk.write(P.heartbeat())
+                beat += 1
+                self.lnk.write(P.heartbeat(beat))
             if d.ready and d.my and now >= next_stats:
                 next_stats = now + STATS_SEC
                 self.lnk.write(P.ask_stats(d.my, random.randint(1, 0xFFFFFFFE)))
             if d.off_req and now - d.off_req > OFF_SEC:
                 d.off_req = 0.0
                 d.log("bad", "電源が切れていません")
-            if not d.ready and now - asked > 15:                # 設定が来ない時は聞き直す
+            if not d.ready and now - max(asked, d.last_seen) > ASK_SEC:      # 届いている途中では聞き直さない (最初からになる)
                 asked = now
                 self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
             if self.target[0] == "auto" and not d.last_seen and now - opened > 20:
