@@ -19,10 +19,11 @@ import he_gps as G
 import he_kana
 import he_sound
 import he_link as L
+import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -565,10 +566,13 @@ class LinkView(View):
 
 
 class GpsView(View):
-    help = "↑↓:相手 B:場所を登録 V:座標 L:記録 T:テスト ESC:戻る"
+    HELP = "↑↓:相手 ←→:広さ B:登録 V:座標 L:記録 T:テスト TAB:一覧"
+    HELP2 = "↑↓:相手 B:場所を登録 V:座標 L:記録 T:テスト TAB:図"
+    CX, CY, R = 71, 86, 62
 
     def __init__(self, app):
         super().__init__(app)
+        self.help, self.table, self.zoom = self.HELP, False, None       # zoom: None=自動
         self.pick, self.show = None, False                   # 座標は押した時だけ出す (写真に家の場所が写らないように)
 
     def items(self):
@@ -589,6 +593,14 @@ class GpsView(View):
         a, v, it = self.app, self.dev, self.items()
         if val in ("UP", "DOWN") and it:
             self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
+        elif val == "TAB":
+            self.table = not self.table
+            self.help = self.HELP2 if self.table else self.HELP
+        elif val in ("LEFT", "RIGHT") and not self.table:        # 自動 → せまい … 広い → 自動
+            n = len(RD.RINGS) + 1
+            i = ((0 if self.zoom is None else self.zoom + 1) + (1 if val == "RIGHT" else -1)) % n
+            self.zoom = i - 1 if i else None
+            a.say("広さ: " + (f"{RD.name(RD.RINGS[self.zoom][2])} まで" if i else "自動"), 1.5)
         elif val in ("v", "V"):
             self.show = not self.show
         elif val in ("t", "T"):
@@ -608,7 +620,134 @@ class GpsView(View):
                 a.set_spot(num, me[0]) if me else a.say("測位が途切れました")
         return super().key(kind, val)
 
+    def moving(self):
+        """進んでいる向き (度)。止まっている時の向きは当てにならないので None"""
+        g = self.dev.gps
+        return g["course"] if self.dev.here() and (g.get("kmh") or 0) >= 2 and g.get("course") is not None else None
+
+    def fast(self):
+        """電波を受けた直後だけ、波紋のためにこまかく描く"""
+        now = time.time()
+        return not self.table and any(now - n.get("rf", 0) < 1.6 for n in self.dev.nodes.values())
+
+    def look(self, n, now):
+        """(色, 弱いか)。色あい = 電波の強さ、明るさ = 最後に聞いてからの時間"""
+        age, sf = now - (n.get("heard") or 0), self.dev.lora.sf if self.dev.lora else 9
+        near = n.get("hops") in (0, None) and n.get("rssi")
+        weak = bool(near) and (n["rssi"] <= -115 or (n.get("snr") is not None and n["snr"] < -7.5 - 2.5 * (sf - 7) + 5))
+        col = SUB if not near else YEL if weak or n["rssi"] <= -100 else ACC
+        return RD.fade(col, 1.0 if age < 900 else 0.65 if age < 7200 else 0.38), weak and age < 900
+
+    def draw_radar(self, img, d):
+        a, v, now = self.app, self.dev, time.time()
+        st, word = v.gps_state(now)
+        g, it, live = v.gps, self.items(), st == "ok"
+        cx, cy, R = self.CX, self.CY, self.R
+        me = g["pos"] if g else None
+        far = [G.distance(me, v.spot(k)[0]) for k, n in it if v.spot(k) and (v.spot(k)[2] or now - (n.get("heard") or 0) < 7200)] if me else []
+        rings = RD.RINGS[RD.pick(max(far, default=0)) if self.zoom is None else self.zoom]
+        img.paste(RD.background(R, live, BG), (cx - R - 3, cy - R - 3))
+        for t, x, y in (("N", cx, cy - R + 4), ("S", cx, cy + R - 17), ("W", cx - R + 9, cy - 7), ("E", cx + R - 9, cy - 7)):
+            d.text((x - a.f10b.getlength(t) / 2, y), t, fill=(ACC if t == "N" else (120, 140, 70)) if live else NA, font=a.f10b)
+        for m, k in zip(rings, RD.AT):                          # 輪の距離は右下に
+            t = RD.name(m)
+            q = R * k * 0.7071
+            d.text((min(cx + q + 3, 141 - a.f10.getlength(t)) if k == 1 else cx + q + 1, cy + q + (3 if k == 1 else -6)), t,
+                   fill=(110, 130, 62) if live else NA, font=a.f10)
+        boxes = []
+        if me:
+            # 歩いた跡: 明るい点 = その間に電波が聞こえた、赤い点 = 何も聞こえなかった
+            pts = v.trail.pts
+            for i, (t0, p, rs) in enumerate(pts):
+                q = pts[i + 1] if i + 1 < len(pts) else None
+                n = 5 if q and q[0] - t0 < 400 else 1
+                for j in range(n):
+                    (x, y), ok, _, _ = RD.spot_xy(me, (p[0] + (q[1][0] - p[0]) * j / n, p[1] + (q[1][1] - p[1]) * j / n) if n > 1 else p, rings, cx, cy, R)
+                    if ok:
+                        d.rectangle((x, y, x + 1, y + 1) if j == 0 else (x, y, x, y), fill=RD.fade(ACC if rs else BAD, 0.8 if j == 0 else 0.55))
+            cur = self.index(it)
+            for i, (num, n) in sorted(enumerate(it), key=lambda x: x[0] == cur):
+                sp = v.spot(num)
+                if not sp:
+                    continue
+                (x, y), ok, m, deg = RD.spot_xy(me, sp[0], rings, cx, cy, R)
+                col, weak = self.look(n, now)
+                rf = now - n.get("rf", 0)
+                if 0 <= rf < 1.5:                               # いま電波を受けた
+                    w = 4 + rf * 14
+                    d.ellipse((x - w, y - w, x + w, y + w), outline=RD.fade(CYAN, 1 - rf / 1.5))
+                if i == cur:
+                    d.line((cx, cy, x, y), fill=RD.fade(col, 0.45))
+                    d.ellipse((x - 7, y - 7, x + 7, y + 7), outline=FG)
+                if not weak or int(now * 2) % 2:                # 弱い相手は点滅
+                    if ok:
+                        RD.dot(img, x, y, col, hollow=bool(sp[1]))
+                    else:
+                        RD.arrow(img, x, y, deg, col, 6)        # 範囲の外
+                t = (v.nodes[num].get("short") or v.name(num))[:4]
+                w = a.f10b.getlength(t)
+                tx, ty = (x + 9 if x + 9 + w < cx + R else x - 9 - w), y - 8
+                if i == cur or not any(tx < b[2] and tx + w > b[0] and ty < b[3] and ty + 12 > b[1] for b in boxes):
+                    d.text((tx, ty), t, fill=col, font=a.f10b)
+                    boxes.append((tx, ty, tx + w, ty + 12))
+        way = self.moving()
+        if way is not None:
+            RD.arrow(img, cx, cy, way, FG)
+        else:
+            RD.dot(img, cx, cy, ACC if live else NA, 4, glow=live)
+        # 右: 測位と数字
+        x0, w = 143, LCD_W - 148
+        d.text((x0, Y0 - 1), word, fill=STATE_COL[st], font=a.f16b)
+        if g and g["live"]:
+            t = "最後 " + ago(now - g["at"]) if g["lost"] else ago(now - g["at"])
+            d.text((LCD_W - 6 - a.f10.getlength(t), Y0 + 5), t, fill=SUB, font=a.f10)
+        if not g:
+            t = {"wait": "空の見える所で数分"}.get(st, "機器の設定で変えられます" if v.gps_mode == 0 and v.ready else "位置はまだありません")
+            a.fit(d, (x0, Y0 + 20), t, w, a.f10, SUB)
+        else:
+            c = FG if live else SUB
+            t = "  ".join(x for x in (f"衛星{g['sats']}" if live and g["sats"] else "", f"PDOP{g['pdop']:.1f}" if live and g["pdop"] else "",
+                                      f"高さ{g['alt']}m" if g["alt"] is not None else "") if x)
+            a.fit(d, (x0, Y0 + 19), t, w, a.f10, c)
+            t = "前回の位置" if not live else f"{g['kmh'] or 0}km/h  {G.way(way)} {way:.0f}°" if way is not None else "止まっている" if v.here() else ""
+            if self.show:
+                t = f"{g['pos'][0]:.5f}, {g['pos'][1]:.5f}"
+            a.fit(d, (x0, Y0 + 32), t, w, a.f10, CYAN if self.show else c)
+        y = Y0 + 48
+        d.line((x0, y, LCD_W - 6, y), fill=(34, 40, 52))
+        if not it:
+            d.text((x0, y + 8), "まだ誰も聞こえていません", fill=SUB, font=a.f10)
+            return
+        cur = self.index(it)
+        num, n = it[cur]                                        # 選んだ相手をくわしく
+        sp, (col, weak) = v.spot(num), self.look(n, now)
+        a.fit(d, (x0, y + 2), v.name(num), w - 48, a.f12, FG)
+        t = ago(now - n["heard"]) if n.get("heard") else "—"
+        d.text((LCD_W - 6 - a.f10.getlength(t), y + 4), t, fill=FAINT, font=a.f10)
+        if sp and me:
+            m, deg = G.distance(me, sp[0]), G.bearing(me, sp[0])
+            t = G.meters(m)
+            d.text((x0, y + 16), t, fill=col if live else SUB, font=a.f16b)
+            x = x0 + a.f16b.getlength(t) + 8
+            t = (f"{G.way(deg)} {deg:.0f}°" if m > 5 else "すぐそこ") + (f" ±{G.meters(sp[1])}" if sp[1] else "")
+            a.fit(d, (x, y + 22), t, LCD_W - 6 - x, a.f10, SUB)
+        else:
+            d.text((x0, y + 21), "場所不明 (B で登録)" if me else "場所不明", fill=NA, font=a.f10)
+        near = n.get("hops") in (0, None) and n.get("rssi")
+        t = f"{n['rssi']}dBm" + (f"  SNR{n['snr']:.0f}" if n.get("snr") is not None else "") + ("  弱い" if weak else "") if near else (
+            f"{n['hops']}回中継" if n.get("hops") else "まだ直接は聞いていません")
+        a.fit(d, (x0, y + 37), t, w, a.f10, col if near else FAINT)
+        others = [x for i, x in enumerate(it) if i != cur][:2]   # ほかの相手は1行ずつ
+        for i, (num, n) in enumerate(others):
+            yy, sp = y + 53 + i * 14, v.spot(num)
+            RD.dot(img, x0 + 4, yy + 7, self.look(n, now)[0], 2, glow=False)
+            a.fit(d, (x0 + 12, yy), v.name(num), 80, a.f10, SUB)
+            t = G.meters(G.distance(me, sp[0])) if sp and me else "場所不明"
+            d.text((LCD_W - 6 - a.f10.getlength(t), yy), t, fill=SUB if sp and me else NA, font=a.f10)
+
     def draw(self, img, d):
+        if not self.table:
+            return self.draw_radar(img, d)
         a, v, now = self.app, self.dev, time.time()
         st, word = v.gps_state(now)
         g, c = v.gps, STATE_COL[st]
@@ -1045,7 +1184,9 @@ class App:
                 prev = st
             self.tick()
             self.ring(now)
-            fast = 0.25 if st == "ok" and (self.view is None or isinstance(self.view, StatusView)) else 0.5
+            fast = 0.25 if st == "ok" and (self.view is None or isinstance(self.view, (StatusView, GpsView))) else 0.5
+            if isinstance(self.view, GpsView) and self.view.fast():
+                fast = 0.08
             if (self.dev.rev != rev and now - last > 0.12) or now - last > fast:
                 rev, last = self.dev.rev, now
                 self.fb.show(self.frame())

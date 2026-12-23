@@ -47,10 +47,10 @@ class FakeTEcho(threading.Thread):
                 P.enc(5, self.up))
 
     @staticmethod
-    def posb(lat, lon, alt=None, sats=0, bits=32):
+    def posb(lat, lon, alt=None, sats=0, bits=32, kmh=None, course=0):
         x = lambda v: round(v * 1e7) & 0xFFFFFFFF
         return (P.enc(1, x(lat), "x") + P.enc(2, x(lon), "x") + (P.enc(3, alt) if alt is not None else b"") + P.enc(4, int(time.time()), "x") +
-                (P.enc(11, 180) + P.enc(19, sats) if sats else b"") + P.enc(23, bits))
+                (P.enc(11, 180) + (P.enc(15, kmh) + P.enc(16, int(course * 1e5)) if kmh is not None else b"") + P.enc(19, sats) if sats else b"") + P.enc(23, bits))
 
     def position(self, *a, src=ME, **k):
         self.pkt(src, P.PORT_POSITION, self.posb(*a, **k))

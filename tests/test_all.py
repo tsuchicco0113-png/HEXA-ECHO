@@ -15,7 +15,7 @@ import hexaecho as H  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else None
 n_ok = n_ng = 0
-signal.alarm(200)                                   # 止まったら終わらせる
+signal.alarm(240)                                   # 止まったら終わらせる
 
 
 def t(name, cond, info=""):
@@ -393,6 +393,43 @@ dev.batt.pts = type(dev.batt.pts)(sorted(dev.batt.pts), maxlen=dev.batt.pts.maxl
 press("b"); t("電池の画面", type(app.view) is H.BattView); snap("batt"); press("ESC"); t("STATUS に戻る", type(app.view) is H.StatusView); press("ESC")
 app.save_link("ble", "AA:BB", "GMCP_b798"); app.save_link("ble", "CC:DD", "GTE_bc17"); app.save_link("ble", "AA:BB", "GMCP_b798")
 press("6"); t("前につないだ機器が並ぶ", [x[2] for x in app.view.items() if x[0] == "ble"] == ["GMCP_b798", "GTE_bc17"]); snap("link_known"); press("ESC"); snap("home_p1")
+
+# ---- レーダー
+import he_radar as RD  # noqa: E402
+R1 = RD.RINGS[1]
+t("輪の目盛り", [round(RD.frac(m, R1), 2) for m in (0, 100, 500, 1000)] == [0, 0.32, 0.66, 1.0] and all(RD.frac(m + 1, R1) > RD.frac(m, R1) for m in range(0, 3000, 7)))
+t("広さの自動", [RD.pick(m) for m in (0, 80, 400, 3000, 9e6)] == [1, 0, 1, 2, 4])
+(x_, y_), ok_, m_, _ = RD.spot_xy(HERE, NORTH, RD.RINGS[2], 100, 100, 60)
+t("北は上", abs(x_ - 100) < 0.1 and 40 < y_ < 80 and ok_)
+(x_, y_), ok_, _, _ = RD.spot_xy(HERE, (35.6812, 139.9), R1, 100, 100, 60)
+t("範囲の外は縁に", not ok_ and abs(x_ - 160) < 0.5 and abs(y_ - 100) < 0.5, (x_, y_))
+cur[0].unplug(); cur[0] = F.FakeTEcho(); cur[0].start(); until(lambda: dev.ready and dev.who == "T-Echo", 8)
+app.view, app.toast = None, ("", 0); press("7"); snap("radar_wait")
+dev.spots.d = {F.P1: (35.6838, 139.7705), F.C6L: (35.6802, 139.7654)}
+P0 = (35.6786, 139.7640)
+for i in range(9):
+    pos_ = (P0[0] + i * 0.00033, P0[1] + i * 0.00039 + (0.0004 if i % 3 == 1 else 0))
+    n_ = len(dev.trail.pts); cur[0].position(*pos_, 41, sats=9, kmh=4, course=45); until(lambda: len(dev.trail.pts) > n_)
+    if i not in (3, 4):
+        r_ = dev.last_rf; cur[0].pkt(F.P1, 1, f"歩き{i}".encode(), rssi=-84 - i, snr=6); until(lambda: dev.last_rf != r_)
+t("歩いた跡", len(dev.trail.pts) == 9 and [p[2] is None for p in dev.trail.pts] == [i in (3, 4) for i in range(9)], dev.trail.pts)
+cur[0].position(pos_[0] + 0.00003, pos_[1], 41, sats=9, kmh=4, course=45); time.sleep(0.2)
+t("揺れは跡にしない", len(dev.trail.pts) == 9)
+t("進む向き", app.view.moving() is not None and abs(app.view.moving() - 45) < 0.01 and app.view.fast())
+time.sleep(0.4); app.view.pick = F.P1; snap("radar")
+cur[0].position(pos_[0], pos_[1], 41, sats=9, kmh=0, course=300); until(lambda: dev.gps["kmh"] == 0)
+t("止まっている時は向きを出さない", app.view.moving() is None)
+dev.nodes[F.C6L].update(rssi=-118, snr=-9.0, hops=0, heard=time.time())
+t("弱い相手", app.view.look(dev.nodes[F.C6L], time.time())[1] and not app.view.look(dev.nodes[F.P1], time.time())[1])
+press("DOWN"); press("RIGHT", "RIGHT"); t("広さを変える", app.view.zoom == 1); press("LEFT", "LEFT"); t("自動に戻る", app.view.zoom is None)
+press("RIGHT"); app.toast = ("", 0); time.sleep(0.55 - time.time() % 0.5 if int(time.time() * 2) % 2 == 0 else 0); press("v"); snap("radar_near"); press("v", "LEFT")
+press("TAB"); app.toast = ("", 0); snap("radar_table"); press("TAB")
+t0 = time.time()
+for _ in range(30):
+    app.frame()
+print(f"   参考: レーダー1枚 {(time.time() - t0) / 30 * 1000:.1f}ms")
+cur[0].position(*pos_, 41, sats=0); until(lambda: dev.gps["lost"]); app.toast = ("", 0); snap("radar_lost"); press("ESC")
+dev.spots.d = {}
 
 # 描くのにかかる時間
 t0 = time.time()

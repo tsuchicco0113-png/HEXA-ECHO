@@ -114,7 +114,7 @@ class Device:
         self.alarm = ""
         self.off_req = 0.0                                # 電源を切る指示を出した時刻
         self.powered_off = False
-        self.track, self.spots = G.Track(), G.Spots()
+        self.track, self.spots, self.trail = G.Track(), G.Spots(), G.Trail()
         self.reset()
         self.load()
 
@@ -250,6 +250,7 @@ class Device:
             if self.batt.num is not None:
                 self.reboots, self.last_rf, self.alarm = 0, 0.0, ""
                 self.beats.clear()
+                self.trail = G.Trail()
             self.batt.use(self.my, now)
 
     def _meta(self, d, now):
@@ -310,7 +311,10 @@ class Device:
                 if live and not (self.gps and self.gps["live"] and not self.gps["lost"]):
                     self.log("ok", "GPS が測位しました")
                 self.gps = {"pos": pos, "alt": P.i32(p.get(3)), "sats": p.get(19, 0), "pdop": p.get(11, 0) / 100,
-                            "at": now if live else (p.get(4) or None), "live": live, "lost": False}
+                            "at": now if live else (p.get(4) or None), "live": live, "lost": False,
+                            "kmh": p.get(15), "course": p[16] / 1e5 % 360 if 16 in p else None}
+                if live:
+                    self.trail.add(now, pos)
         else:
             self.nodes.setdefault(num, {})["pos"] = {"pos": pos, "alt": P.i32(p.get(3)), "err": G.coarse(p.get(23, 0)), "at": p.get(4) or None}
 
@@ -397,7 +401,9 @@ class Device:
             if not d.get(14):                                   # MQTT 経由は電波で聞いたことにしない
                 self.last_rf = now
                 self.beats.append((now, "rx"))
-                n["rssi"], n["snr"] = rssi, snr
+                n["rssi"], n["snr"], n["rf"] = rssi, snr, now
+                if self.here(now):
+                    self.trail.heard(rssi)
                 if d.get(15):
                     n["hops"] = max(d[15] - d.get(9, 0), 0)
                 me = self.here(now)

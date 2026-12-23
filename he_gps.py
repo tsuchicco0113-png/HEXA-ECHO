@@ -84,6 +84,24 @@ class Track:
                     [int(now * 1000), time.strftime("%H:%M:%S", time.localtime(now)), text, f"{me[0]:.7f}", f"{me[1]:.7f}", int(age)])
 
 
+class Trail:
+    """歩いた跡。画面に出すだけで、保存はしない。1点 = [時刻, 緯度経度, その間に聞こえた一番強い RSSI (無ければ None)]"""
+    STEP = 12                                          # これより動いていなければ同じ場所とみなす (m)。GPS の揺れを跡にしない
+
+    def __init__(self):
+        self.pts = []
+
+    def add(self, now, pos):
+        if self.pts and distance(self.pts[-1][1], pos) < self.STEP:
+            self.pts[-1][0] = now
+            return
+        self.pts = (self.pts + [[now, pos, None]])[-600:]
+
+    def heard(self, rssi):
+        if self.pts and rssi:
+            self.pts[-1][2] = max(self.pts[-1][2] or -999, rssi)
+
+
 class Spots:
     """手で決めた相手の場所。相手が位置を送っていなくても距離が出る"""
 
