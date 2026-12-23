@@ -10,16 +10,18 @@ import he_link as L  # noqa: E402
 import he_proto as P  # noqa: E402
 
 LORA = P.enc(1, 1) + P.enc(2, 10) + P.enc(7, 5) + P.enc(9, 1) + P.enc(10, 4) + P.enc(11, 13)
-SENT, LAST = [], []
+SENT, LAST, FAIL = [], [], []
 
 
 class BleakClient:
     def __init__(self, addr, timeout=0, disconnected_callback=None):
+        self.how = addr
         self.box, self.cb, self.lost = collections.deque(), None, disconnected_callback
         LAST.append(self)
 
     async def connect(self):
-        pass
+        if FAIL and FAIL[0](self.how):
+            raise RuntimeError("was not found")
 
     async def disconnect(self):
         pass
@@ -45,6 +47,8 @@ class BleakClient:
 
 
 sys.modules["bleak"] = types.SimpleNamespace(BleakClient=BleakClient)
+sys.modules["bleak.backends"] = types.ModuleType("bleak.backends")
+sys.modules["bleak.backends.device"] = types.SimpleNamespace(BLEDevice=lambda a, n, d, r: types.SimpleNamespace(address=a, details=d))
 L.HEARTBEAT_SEC = 0.3
 dev = L.Device()
 mgr = L.Manager(dev, ("ble", "AA"))
@@ -68,6 +72,14 @@ r.append(("BLE: 知らせで受信", until(lambda: dev.unread == 1)))
 r.append(("BLE: 送信", mgr.send_text("やあ") is None and until(lambda: len(SENT) == 1)))
 c.lost(c)
 r.append(("BLE: 切れたらつなぎ直す", until(lambda: len(LAST) == 2 and dev.ready, 6)))
+r.append(("BLE: 登録済みは探さず直接つなぐ", not isinstance(LAST[-1].how, str) and LAST[-1].how.details["path"].endswith("/dev_AA")))
+FAIL.append(lambda how: not isinstance(how, str))
+n = len(LAST)
+LAST[-1].lost(LAST[-1])
+r.append(("BLE: 直接がだめなら探してつなぐ", until(lambda: len(LAST) == n + 2 and dev.ready and dev.link == "接続", 8) and LAST[-1].how == "AA"))
+FAIL[0] = lambda how: True
+LAST[-1].lost(LAST[-1])
+r.append(("BLE: どちらもだめなら理由を出す", until(lambda: "見つかりません" in dev.link_msg, 8)))
 mgr.stop()
 for n, ok in r:
     print("ok " if ok else "NG ", n)

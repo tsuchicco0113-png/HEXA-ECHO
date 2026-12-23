@@ -10,6 +10,7 @@ import random
 import re
 import select
 import struct
+import subprocess
 import termios
 import threading
 import time
@@ -519,20 +520,40 @@ BLE_TO, BLE_FROM = "f75c76d2-129e-4dad-a1dd-7866124401e7", "2c55e69e-4993-11ed-b
 BLE_NUM = "ed9da18c-a800-4f66-a670-aa7547e34453"
 
 
+def ble_known(addr):
+    """BlueZ がもう知っている機器を指す BLEDevice。普通の名前指定だと bleak はまず電波を探すが、
+    OS がつかんだままの機器は電波を出さず見つからない。これを渡すと探さずに直接つなぎ、つかまれていればそのまま使う"""
+    from bleak.backends.device import BLEDevice
+    hci = sorted(os.path.basename(p) for p in glob.glob("/sys/class/bluetooth/hci*") if ":" not in p)
+    details = {"path": f"/org/bluez/{hci[0] if hci else 'hci0'}/dev_{addr.upper().replace(':', '_')}", "props": {}}
+    try:
+        return BLEDevice(addr, None, details)
+    except TypeError:                                          # 古い bleak は RSSI も要る
+        return BLEDevice(addr, None, details, 0)
+
+
+def ble_paired():
+    """[(アドレス, 名前)] ペアリング済みの Meshtastic らしい機器 (名前が ○○_1a2b の形)"""
+    try:
+        r = subprocess.run(["bluetoothctl", "devices", "Paired"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return re.findall(r"^Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (.+_[0-9a-f]{4})\s*$", r.stdout, re.M)
+
+
 class BleLink:
     """bleak で接続。asyncio は専用スレッドに閉じ込め、外からは SerialLink と同じ形で使う"""
     kind = "BLE"
 
     def __init__(self, addr):
         import asyncio
-        from bleak import BleakClient
         self.aio, self.q, self.err = asyncio, queue.Queue(), None
         self.loop = asyncio.new_event_loop()
         self.th = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.th.start()
-        self.client = BleakClient(addr, timeout=20, disconnected_callback=lambda _c: self._lost())
+        self.client = None
         try:
-            self._run(self._open(), 30)
+            self._run(self._open(addr), 60)
         except BaseException:
             self.close()
             raise
@@ -543,9 +564,22 @@ class BleLink:
     def _run(self, coro, timeout):
         return self.aio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
-    async def _open(self):
+    async def _open(self, addr):
+        from bleak import BleakClient
         self.gate = self.aio.Lock()
-        await self.client.connect()
+        why = None
+        for how in (ble_known, str):                           # 知っている機器に直接 → だめなら電波を探してから
+            try:
+                self.client = BleakClient(how(addr), timeout=20, disconnected_callback=lambda _c: self._lost())
+                await self.client.connect()
+                break
+            except ImportError:
+                raise
+            except Exception as e:
+                why = why or e
+                if how is str:
+                    raise OSError(errno.EHOSTUNREACH, f"見つかりません。スマホが接続中か、離れています ({type(why).__name__})") from e
+        self.err = None                                        # 1回目の失敗で付いた「切れました」を消す
         await self.client.start_notify(BLE_NUM, lambda *_: self.loop.create_task(self._drain()))
 
     async def _drain(self):
@@ -580,7 +614,8 @@ class BleLink:
 
     def close(self):
         try:
-            self._run(self.client.disconnect(), 5)
+            if self.client:
+                self._run(self.client.disconnect(), 5)
         except Exception:
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)

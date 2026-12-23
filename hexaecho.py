@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -518,14 +518,21 @@ class LinkView(View):
         self.sel, self.busy = 0, False
         self.ble = [(x, n, None) for x, n in app.known]          # 前につないだ物は探さなくても選べる
         self.usb = self.mgr.ports()
+        threading.Thread(target=self.add_paired, daemon=True).start()
 
     def items(self):
         return ([("auto", None, "自動 (USB)", "挿してある機器につなぐ")] +
                 [("usb", p, os.path.basename(p), n) for p, n in self.usb] +
-                [("ble", x, n, f"{x}  {r}dBm" if r else "前につないだ機器 (BLE)") for x, n, r in self.ble])
+                [("ble", x, n, f"{x}  {r}dBm" if r else "登録済み (BLE)") for x, n, r in self.ble])
 
     def status(self):
         return "BLE を探しています" if self.busy else (self.dev.link_name or self.dev.link)
+
+    def add_paired(self):
+        """ペアリング済みは、つかまれていて探しても見つからないことがあるので、いつも並べる"""
+        names = dict(self.app.paired())
+        self.ble = [(x, names.get(x, n) if n == x else n, r) for x, n, r in self.ble]
+        self.ble = self.ble + [(x, n, None) for x, n in names.items() if x not in [b[0] for b in self.ble]]
 
     def scan(self):
         try:
@@ -536,6 +543,7 @@ class LinkView(View):
             self.app.say("bleak がありません (sh install.sh)", 4)
         except Exception as e:
             self.app.say(f"BLE を使えません: {e}", 4)
+        self.add_paired()
         self.busy = False
 
     def key(self, kind, val):
@@ -823,7 +831,7 @@ class App:
             self.known.append((ln["addr"], ln["addr"]))
         self.sound = he_sound.Sound(load_json(CFG + "/sound.json", {}).get("level", 2)) if not sim else he_sound.Sound(2, ["true"])
         self.arrived, self.was_ok, self.gone_at, self.alarmed, self.lowed = dev.arrived, False, 0.0, False, False
-        self.clip, self.scan = clip_latest, L.ble_scan
+        self.clip, self.scan, self.paired = clip_latest, L.ble_scan, L.ble_paired
         self.phrases = [p for p in load_json(CFG + "/phrases.json", PHRASES) if isinstance(p, str) and p] or PHRASES
 
     # ---- 部品

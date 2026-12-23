@@ -1,4 +1,4 @@
-# HEXA ECHO v0.5.0
+# HEXA ECHO v0.5.1
 
 CardputerZero から LILYGO **T-Echo** (Meshtastic) を見張り、文を読み書きするアプリ。P1 (SenseCAP Solar Node) と Unit C6L にもつなげる。強調色はライム。
 
@@ -154,11 +154,12 @@ bluetoothctl
   scan on            # T-Echo の名前とアドレスを探す
   # ↑ 名前が出たら scan off せずに続ける
   pair XX:XX:XX:XX:XX:XX
-  trust XX:XX:XX:XX:XX:XX
   disconnect XX:XX:XX:XX:XX:XX
   quit
 ```
 (`bluetoothctl` を先に起動して、その中で1行ずつ打つ)
+
+`trust` は打たない。打つと CPZ が勝手につなぎ直して機器をつかみ、スマホからつなげなくなる。打ってしまったら `bluetoothctl untrust XX:…` で戻す。
 
 その後 LINK で B → 選んで ENTER。次からは自動で、一度つないだ機器は LINK に並ぶので探さずに切り替えられる。
 同時につなぐのは1台だけ。アプリを開いている間はつないだまま、閉じると切れる。C6L は Wi-Fi を使っている間 Bluetooth が止まるので USB でつなぐ。

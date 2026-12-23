@@ -125,6 +125,7 @@ app = H.App(FB(), Keys(), dev, mgr, sim=True)
 app.phrases = H.PHRASES
 app.clip = lambda: "本日の土山は雪。峠道は凍結注意"
 app.scan = lambda: [("AA:BB:CC:DD:EE:FF", "GMCE_1cea", -58)]
+app.paired = lambda: []
 shots = []
 
 
@@ -430,6 +431,12 @@ for _ in range(30):
 print(f"   参考: レーダー1枚 {(time.time() - t0) / 30 * 1000:.1f}ms")
 cur[0].position(*pos_, 41, sats=0); until(lambda: dev.gps["lost"]); app.toast = ("", 0); snap("radar_lost"); press("ESC")
 dev.spots.d = {}
+
+app.paired = lambda: [("AA:BB", "GMCP_b798"), ("EE:FF", "NEW_1234")]
+press("6"); t("ペアリング済みも並ぶ", until(lambda: [x[2] for x in app.view.items() if x[0] == "ble"] == ["GMCP_b798", "GTE_bc17", "NEW_1234"]), app.view.items()); press("ESC")
+os.makedirs(tmp + "/bin"); open(tmp + "/bin/bluetoothctl", "w").write("#!/bin/sh\necho 'Device F7:C7:40:AC:B7:98 GMCP_b798'\necho 'Device 11:22:33:44:55:66 My Keyboard'\n")
+os.chmod(tmp + "/bin/bluetoothctl", 0o755); os.environ["PATH"] = tmp + "/bin:" + os.environ["PATH"]
+t("Meshtastic らしい物だけ拾う", L.ble_paired() == [("F7:C7:40:AC:B7:98", "GMCP_b798")], L.ble_paired())
 
 # 描くのにかかる時間
 t0 = time.time()
