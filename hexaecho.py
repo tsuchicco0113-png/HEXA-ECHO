@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""HEXA ECHO — LILYGO T-Echo を CardputerZero から見張り、読み書きする
+電子ペーパーは絵が止まるので、T-Echo が動いているかどうかが見た目で分からない。
+10秒ごとに声をかけて返事を確かめ、生きている・電池・受信・送信をこちらの画面に出す。"""
+import argparse
+import json
+import math
+import os
+import signal
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+
+from PIL import Image, ImageDraw
+
+import he_kana
+import he_link as L
+from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
+                   honeycomb_bg, nav, signal_launcher)
+
+VERSION = "0.1.0"
+TOP_H, BOT_H = 18, 16
+Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
+ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
+ACC_DIM = (46, 56, 18)
+ACC_BG = (30, 36, 16)
+WARN, BAD, OK = (255, 150, 60), (255, 70, 90), (90, 220, 130)
+CYAN, YEL, NA, FAINT = (90, 220, 240), (255, 214, 90), (70, 76, 90), (90, 98, 115)
+STATE_COL = {"ok": ACC, "wait": YEL, "dead": BAD, "off": NA, "load": CYAN}
+DATA = os.path.expanduser("~/.local/share/hexaecho")
+CFG = os.path.expanduser("~/.config/hexaecho")
+CLIP_URL = "http://127.0.0.1:8080/api/latest"
+PHRASES = ["ただいま", "もうすぐ帰るね", "ごはんだよ", "おやすみ", "テストです", "了解"]
+
+MODS = [("status", "STATUS", "稼働状態をくわしく"), ("inbox", "INBOX", "届いた文を読む"), ("send", "SEND", "文を打って送る"),
+        ("nodes", "NODES", "聞こえた相手の一覧"), ("check", "CHECK", "送信の条件と設定"), ("link", "LINK", "T-Echo とのつなぎ方")]
+
+
+def ago(sec):
+    if sec is None:
+        return "—"
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}秒前"
+    if sec < 3600:
+        return f"{sec // 60}分前"
+    return f"{sec // 3600}時間前" if sec < 86400 else f"{sec // 86400}日前"
+
+
+def span(sec):
+    if sec is None:
+        return "—"
+    m = int(sec) // 60
+    if m < 60:
+        return f"{m}分"
+    return f"{m // 60}時間{m % 60}分" if m < 1440 else f"{m // 1440}日{m // 60 % 24}時間"
+
+
+def when(t):
+    lt = time.localtime(t)
+    same = time.strftime("%Y%m%d", lt) == time.strftime("%Y%m%d")
+    return time.strftime("%H:%M" if same else "%m/%d", lt)
+
+
+def load_json(path, default):
+    try:
+        v = json.load(open(path, encoding="utf-8"))
+        return v if isinstance(v, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, v):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(v, f, ensure_ascii=False, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def clip_latest():
+    with urllib.request.urlopen(CLIP_URL, timeout=2) as r:
+        return " ".join(r.read(4096).decode("utf-8", "replace").split())
+
+
+# ================================================================ 画面 (ホーム以外)
+class View:
+    typing = False
+    help = "ESC:戻る"
+
+    def __init__(self, app):
+        self.app, self.dev, self.mgr = app, app.dev, app.mgr
+
+    def leave(self):
+        pass
+
+    def status(self):
+        return ""
+
+    def key(self, kind, val):
+        return "back" if val == "ESC" else None
+
+    def draw(self, img, d):
+        pass
+
+
+class StatusView(View):
+    help = "O:送信オン/オフ  R:読み直す  ESC:戻る"
+
+    def status(self):
+        return self.dev.link_name or self.dev.link_msg
+
+    def key(self, kind, val):
+        if val in ("o", "O"):
+            self.app.toggle_tx()
+        elif val in ("r", "R"):
+            self.mgr.kick.set()
+            self.app.say("つなぎ直して読み直します")
+        return super().key(kind, val)
+
+    def draw(self, img, d):
+        a, v = self.app, self.dev
+        st, word, age = v.state()
+        col = STATE_COL[st]
+        d.rounded_rectangle((4, Y0, 156, Y0 + 40), 6, fill=(16, 19, 27), outline=col)
+        a.pulse(d, 20, Y0 + 20, st)
+        d.text((36, Y0 + 3), word, fill=col, font=a.f16b)
+        d.text((36, Y0 + 23), f"応答 {ago(age)}" if age is not None else v.link_msg[:12], fill=SUB, font=a.f10)
+        d.rounded_rectangle((162, Y0, LCD_W - 5, Y0 + 40), 6, fill=(16, 19, 27), outline=(34, 40, 52))
+        a.battery(d, 170, Y0 + 5, wide=True)
+        lo, s = v.lora, v.stats
+        pct = (lambda x: "—" if x is None else f"{x:.1f}%")
+        rows = [("稼働", span(v.uptime) + (f" 再起動{v.reboots}" if v.reboots else "")), ("版", v.fw or "—"),
+                ("送信", "—" if not lo else ("オン" if lo.tx_enabled else "オフ")),
+                ("電波受信", ago(time.time() - v.last_rf) if v.last_rf else "まだ"),
+                ("ch使用", pct(v.ch_util)), ("送信率", pct(v.air_util)),
+                ("受信数", f"{s['rx']} 不良{s['bad']}" if s else "—"), ("送信数", str(s["tx"]) if s else "—")]
+        for i, (k, t) in enumerate(rows):
+            x, y = 6 + (i % 2) * 158, Y0 + 44 + (i // 2) * 13
+            d.text((x, y), k, fill=FAINT, font=a.f10)
+            c = WARN if k == "送信" and v.leaking() else FG
+            a.fit(d, (x + 52, y), t, 102, a.f10, c)
+        y = Y0 + 98
+        d.line((4, y, LCD_W - 5, y), fill=(34, 40, 52))
+        cols = {"ok": OK, "warn": WARN, "bad": BAD, "rx": CYAN}
+        for i, (t, kind, txt) in enumerate(list(v.events)[-2:][::-1]):
+            d.text((6, y + 2 + i * 13), time.strftime("%H:%M:%S", time.localtime(t)), fill=FAINT, font=a.f10)
+            a.fit(d, (58, y + 2 + i * 13), txt, LCD_W - 64, a.f10, cols.get(kind, SUB))
+
+
+class InboxView(View):
+    help = "↑↓:選ぶ  ENTER:全文/返す  ESC:戻る"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.sel, self.full, self.scroll = 0, False, 0
+        self.dev.unread = 0
+
+    def items(self):
+        return list(self.dev.messages)[::-1]
+
+    def status(self):
+        return f"{len(self.dev.messages)}件"
+
+    def key(self, kind, val):
+        it = self.items()
+        if self.full:
+            if val == "ESC":
+                self.full = False
+            elif val == "ENTER":
+                self.app.open("send", ch=it[self.sel]["ch"])
+            elif val in ("UP", "DOWN"):
+                self.scroll = max(0, self.scroll + (1 if val == "DOWN" else -1))
+            return None
+        if val in ("UP", "DOWN") and it:
+            self.sel = max(0, min(len(it) - 1, self.sel + (1 if val == "DOWN" else -1)))
+        elif val == "ENTER" and it:
+            self.full, self.scroll = True, 0
+        return super().key(kind, val)
+
+    MARK = {"sending": ("…", YEL), "queued": ("送信", FG), "relayed": ("中継済", OK), "alone": ("中継なし", WARN), "ng": ("失敗", BAD)}
+
+    def draw(self, img, d):
+        a, v = self.app, self.dev
+        if v.unread:                                         # 開いている間に届いた分は、選んでいた文がずれないように
+            self.sel += v.unread if (self.sel or self.full) else 0
+            v.unread = 0
+        it = self.items()
+        if not it:
+            d.text((14, Y0 + 40), "まだ何も届いていません", fill=SUB, font=a.f12)
+            return
+        self.sel = min(self.sel, len(it) - 1)
+        if self.full:
+            m = it[self.sel]
+            head = (m["name"] if m["dir"] == "in" else "自分") + ("  DM" if m.get("dm") else f"  {v.channel_name(m['ch'])}")
+            a.fit(d, (6, Y0), head, 220, a.f12, CYAN if m["dir"] == "in" else ACC)
+            d.text((LCD_W - 66, Y0 + 1), time.strftime("%m/%d %H:%M", time.localtime(m["t"])), fill=SUB, font=a.f10)
+            if m["dir"] == "in":
+                sub = "  ".join(x for x in (f"{m['rssi']}dBm" if m.get("rssi") else "", f"SNR{m['snr']:.1f}" if m.get("snr") is not None
+                                            else "", "" if m.get("hops") is None else ("直接" if m["hops"] == 0 else f"{m['hops']}回中継")) if x)
+            else:
+                sub = self.MARK[m["state"]][0] + (f"  {m['why']}" if m["why"] else "")
+            d.text((6, Y0 + 16), sub, fill=SUB, font=a.f10)
+            lines = a.wrap(m["text"], a.f14, LCD_W - 16)
+            self.scroll = min(self.scroll, max(0, len(lines) - 5))
+            for i, ln in enumerate(lines[self.scroll:self.scroll + 5]):
+                d.text((8, Y0 + 32 + i * 19), ln, fill=FG, font=a.f14)
+            return
+        top = max(0, min(self.sel - 3, len(it) - 8))
+        for i, m in enumerate(it[top:top + 8]):
+            y = Y0 + i * 16
+            if top + i == self.sel:
+                d.rectangle((2, y, LCD_W - 3, y + 15), fill=ACC_DIM)
+            d.text((6, y + 1), when(m["t"]), fill=FAINT, font=a.f10)
+            mine = m["dir"] == "out"
+            a.fit(d, (40, y + 1), "自分" if mine else m["name"], 62, a.f10, ACC if mine else CYAN)
+            right = LCD_W - 6
+            if mine:
+                t, c = self.MARK[m["state"]]
+                right -= a.f10.getlength(t)
+                d.text((right, y + 1), t, fill=c, font=a.f10)
+            a.fit(d, (106, y + 1), m["text"], right - 112, a.f10, FG)
+
+
+class SendView(View):
+    typing = True
+    help = "ENTER:送る TAB:あアA ↑↓:定型/CLIP ←→:宛先 ESC:戻る"
+
+    def __init__(self, app, ch=None):
+        super().__init__(app)
+        self.inp = app.draft
+        chans = self.dev.active_channels()
+        want = app.last_ch if ch is None else ch
+        self.ch = want if want in chans else chans[0]
+        self.pick = -1
+        self.confirm = False
+
+    def status(self):
+        return "確認" if self.confirm else "入力 " + self.inp.MODES[self.inp.mode]
+
+    def phrases(self):
+        return ["CLIP"] + self.app.phrases
+
+    def key(self, kind, val):
+        a = self.app
+        if self.confirm:
+            self.confirm = False
+            if val == "ENTER":
+                why = self.mgr.send_text(self.inp.value(), self.ch)
+                if why:
+                    a.say(why, 4)
+                else:
+                    a.last_ch = self.ch
+                    self.inp.set("")
+                    a.say("T-Echo に渡しました")
+                    a.open("inbox")
+            return None
+        if kind == "CHAR":
+            self.inp.key(val)
+            self.pick = -1
+        elif val == "BS":
+            self.inp.back()
+        elif val == "TAB":
+            self.inp.next_mode()
+        elif val in ("LEFT", "RIGHT"):
+            c = self.dev.active_channels()
+            i = c.index(self.ch) if self.ch in c else 0
+            self.ch = c[(i + (1 if val == "RIGHT" else -1)) % len(c)]
+        elif val in ("UP", "DOWN"):
+            p = self.phrases()
+            if self.pick < 0 and self.inp.value():
+                a.say("先に文を消してください (書きかけを守るため)")
+                return None
+            self.pick = (self.pick + (1 if val == "DOWN" else -1)) % len(p) if self.pick >= 0 else (0 if val == "DOWN" else len(p) - 1)
+            if self.pick == 0:
+                try:
+                    self.inp.set(a.clip())
+                    a.say("HEXA CLIP の最新を入れました")
+                except (OSError, ValueError):
+                    self.inp.set("")
+                    a.say("HEXA CLIP につながりません")
+            else:
+                self.inp.set(p[self.pick])
+        elif val == "ENTER":
+            if not self.inp.value():
+                a.say("文章が空です")
+            else:
+                why = self.dev.tx_block()
+                n = len(self.inp.text.encode())
+                if why:
+                    a.say(why, 4)
+                elif n > L.MAX_TEXT:
+                    a.say(f"長すぎます ({n}/{L.MAX_TEXT}バイト)")
+                else:
+                    self.confirm = True
+        elif val == "ESC":
+            self.inp.flush()
+            return "back"
+        return None
+
+    def draw(self, img, d):
+        a, v = self.app, self.dev
+        n = len((self.inp.text + self.inp.pend).encode())
+        d.text((6, Y0), "宛先", fill=FAINT, font=a.f10)
+        nm = v.channel_name(self.ch)
+        a.fit(d, (42, Y0 - 1), nm, 108, a.f12, ACC)
+        x, y = 48 + min(108, a.f12.getlength(nm)), Y0 + 7
+        d.polygon((37, y - 4, 37, y + 4, 32, y), fill=ACC)
+        d.polygon((x, y - 4, x, y + 4, x + 5, y), fill=ACC)
+        ms = v.airtime(n)
+        over = n > L.MAX_TEXT
+        t = f"{n}/{L.MAX_TEXT}B" + (f"  約{ms / 1000:.1f}秒" if ms else "")
+        d.text((LCD_W - 6 - a.f10.getlength(t), Y0), t, fill=BAD if over else SUB, font=a.f10)
+        box = (4, Y0 + 16, LCD_W - 5, Y0 + 96)
+        d.rounded_rectangle(box, 6, fill=(16, 19, 27), outline=ACC if self.confirm else (50, 58, 74))
+        done = len(self.inp.text)
+        lines = a.wrap(self.inp.text + self.inp.pend, a.f14, LCD_W - 26) or [""]
+        shown = lines[-4:]
+        for i, ln in enumerate(shown):
+            d.text((11, box[1] + 2 + i * 19), ln, fill=FG, font=a.f14)
+        x = 11 + a.f14.getlength(shown[-1])
+        y = box[1] + 2 + (len(shown) - 1) * 19
+        if self.inp.pend and shown[-1].endswith(self.inp.pend):
+            d.line((x - a.f14.getlength(self.inp.pend), y + 18, x, y + 18), fill=ACC)
+        if not self.confirm and int(time.time() * 2) % 2:
+            d.line((x + 1, y + 2, x + 1, y + 17), fill=ACC)
+        if not done and not self.inp.pend:
+            d.text((18, box[1] + 3), "ローマ字で入力  漢字は ↓ で HEXA CLIP から", fill=NA, font=a.f10)
+        d.rectangle((0, Y0 + 100, LCD_W, Y0 + 116), fill=(12, 14, 20))
+        why = v.tx_block()
+        if self.confirm:
+            d.text((8, Y0 + 100), "電波を出します。ENTER:送る  他のキー:やめる", fill=ACC, font=a.f12)
+        elif why:
+            a.fit(d, (8, Y0 + 101), "送れません  " + why, LCD_W - 16, a.f10, WARN)
+        else:
+            d.text((8, Y0 + 101), "送信できます  条件OK", fill=OK, font=a.f10)
+
+
+class NodesView(View):
+    help = "↑↓:選ぶ  ESC:戻る"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.top = 0
+
+    def items(self):
+        v = self.dev
+        return sorted(((k, n) for k, n in v.nodes.items() if k != v.my), key=lambda x: -(x[1].get("heard") or 0))
+
+    def status(self):
+        return f"{len(self.items())}台"
+
+    def key(self, kind, val):
+        if val in ("UP", "DOWN"):
+            self.top = max(0, min(max(0, len(self.items()) - 8), self.top + (1 if val == "DOWN" else -1)))
+        return super().key(kind, val)
+
+    def draw(self, img, d):
+        a, v = self.app, self.dev
+        it = self.items()
+        if not it:
+            d.text((14, Y0 + 40), "まだ誰も聞こえていません", fill=SUB, font=a.f12)
+        now = time.time()
+        for i, (num, n) in enumerate(it[self.top:self.top + 8]):
+            y = Y0 + i * 16
+            h = n.get("heard") or 0
+            fresh = h and now - h < 7200
+            d.ellipse((6, y + 5, 11, y + 10), fill=ACC if fresh else NA)
+            a.fit(d, (17, y + 1), v.name(num), 110, a.f10, FG if fresh else SUB)
+            d.text((132, y + 1), ago(now - h) if h else "—", fill=SUB, font=a.f10)
+            hp = n.get("hops")
+            d.text((186, y + 1), "" if hp is None else ("直接" if hp == 0 else f"中継{hp}"), fill=CYAN if hp == 0 else SUB, font=a.f10)
+            if n.get("snr") is not None:
+                d.text((222, y + 1), f"SNR{n['snr']:.0f}", fill=SUB, font=a.f10)
+            lv = n.get("level")
+            if lv:
+                t = "給電" if lv > 100 else f"{lv}%"
+                d.text((LCD_W - 8 - a.f10.getlength(t), y + 1), t, fill=WARN if lv <= 20 else SUB, font=a.f10)
+
+
+class CheckView(View):
+    help = "O:送信オン/オフ  A:条件に合わせる  ESC:戻る"
+
+    def status(self):
+        r = self.dev.rules()
+        return "読込待ち" if r is None else ("すべて合格" if L.all_ok(r) else f"{sum(not x[1] for x in r)}件 合わない")
+
+    def key(self, kind, val):
+        if val in ("o", "O"):
+            self.app.toggle_tx()
+        elif val in ("a", "A"):
+            if L.all_ok(self.dev.rules()):
+                self.app.say("もう条件に合っています")
+            elif self.app.ask("T-Echo の設定を書き換えますか?", "LiteFast・スロット13・4dBm にします",
+                              "LongFast の相手とは話せなくなります"):
+                self.app.say(self.mgr.fix_lora() or "書き込みました。T-Echo が再起動します", 4)
+        return super().key(kind, val)
+
+    def draw(self, img, d):
+        a, v = self.app, self.dev
+        rules = v.rules()
+        if rules is None:
+            d.text((14, Y0 + 40), "T-Echo の設定を読むと出ます", fill=SUB, font=a.f12)
+            return
+        for i, (k, ok, now, need) in enumerate(rules):
+            y = Y0 + 2 + i * 18
+            c = OK if ok else WARN
+            d.polygon(hexpts(14, y + 8, 7), fill=tuple(x // 4 for x in c), outline=c)
+            if ok:
+                d.line((11, y + 8, 13, y + 11, 18, y + 5), fill=c, width=2)
+            else:
+                d.line((11, y + 5, 17, y + 11), fill=c, width=2)
+                d.line((17, y + 5, 11, y + 11), fill=c, width=2)
+            d.text((28, y), k, fill=FG, font=a.f12)
+            a.fit(d, (78, y), now, 130, a.f12, FG if ok else WARN)
+            d.text((214, y + 1), need, fill=FAINT, font=a.f10)
+        y = Y0 + 96
+        on = v.lora.tx_enabled
+        d.rounded_rectangle((4, y, LCD_W - 5, y + 22), 5, fill=(16, 19, 27), outline=(34, 40, 52))
+        d.text((12, y + 3), "送信", fill=FG, font=a.f12)
+        bad = v.leaking()
+        d.text((44, y + 3), "オン" if on else "オフ", fill=BAD if bad else (ACC if on else SUB), font=a.f12)
+        a.fit(d, (78, y + 4), "条件外なのに T-Echo が自分で電波を出します" if bad else
+              ("文を送れます" if on else "受信だけ。T-Echo は電波を出しません"), 230, a.f10, WARN if bad else SUB)
+
+
+class LinkView(View):
+    help = "↑↓:選ぶ ENTER:つなぐ B:BLEを探す ESC:戻る"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.sel, self.ble, self.busy = 0, [], False
+        self.usb = self.mgr.ports()
+
+    def items(self):
+        return ([("auto", None, "自動 (USB)", "挿してある T-Echo につなぐ")] +
+                [("usb", p, os.path.basename(p), n) for p, n in self.usb] +
+                [("ble", x, n, f"{x}  {r}dBm" if r else x) for x, n, r in self.ble])
+
+    def status(self):
+        return "BLE を探しています" if self.busy else (self.dev.link_name or self.dev.link)
+
+    def scan(self):
+        try:
+            self.ble = self.app.scan()
+            self.app.say(f"BLE で {len(self.ble)}台 見つかりました" if self.ble else "BLE で見つかりません (スマホが接続中?)", 4)
+        except ImportError:
+            self.app.say("bleak がありません (sh install.sh)", 4)
+        except Exception as e:
+            self.app.say(f"BLE を使えません: {e}", 4)
+        self.busy = False
+
+    def key(self, kind, val):
+        it = self.items()
+        if val in ("UP", "DOWN"):
+            self.sel = (self.sel + (1 if val == "DOWN" else -1)) % len(it)
+        elif val in ("b", "B") and not self.busy:
+            self.busy = True
+            threading.Thread(target=self.scan, daemon=True).start()
+        elif val == "ENTER":
+            k, addr, name, _ = it[min(self.sel, len(it) - 1)]
+            self.mgr.retarget(k, addr)
+            self.app.save_link(k, addr)
+            self.app.say(f"{name} につなぎます")
+        return super().key(kind, val)
+
+    def draw(self, img, d):
+        a = self.app
+        for i, (k, addr, name, desc) in enumerate(self.items()[:6]):
+            y = Y0 + i * 18
+            if i == self.sel:
+                d.rectangle((2, y, LCD_W - 3, y + 17), fill=ACC_DIM)
+            cur = self.mgr.target == (k, addr)
+            d.polygon(hexpts(12, y + 8, 5), fill=ACC if cur else None, outline=ACC if cur else NA)
+            a.fit(d, (24, y + 1), name, 110, a.f12, FG)
+            a.fit(d, (140, y + 2), desc, LCD_W - 146, a.f10, SUB)
+        a.fit(d, (6, Y1 - 15), "USB 給電中は電池の%が出ないことがあります。BLE なら出ます", LCD_W - 12, a.f10, FAINT)
+
+
+VIEWS = {"status": StatusView, "inbox": InboxView, "send": SendView, "nodes": NodesView, "check": CheckView, "link": LinkView}
+
+
+# ================================================================ 本体
+class App:
+    POS = [(27, 46), (75, 46), (123, 46), (51, 86), (99, 86), (147, 86)]
+    R = 24
+
+    def __init__(self, fb, keys, dev, mgr, sim=False):
+        self.fb, self.keys, self.dev, self.mgr, self.sim = fb, keys, dev, mgr, sim
+        self.f10, self.f12, self.f14 = (find_font(s)[0] for s in (10, 12, 14))
+        self.f11b, self.f10b, self.f16b, self.f22b = (find_font(s, bold=True)[0] for s in (11, 10, 16, 22))
+        self.honey = honeycomb_bg()
+        self.hexes = {}
+        self.sel, self.view, self.toast = 0, None, ("", 0)
+        self.draft, self.last_ch = he_kana.Input(), 0
+        self.clip, self.scan = clip_latest, L.ble_scan
+        self.phrases = [p for p in load_json(CFG + "/phrases.json", PHRASES) if isinstance(p, str) and p] or PHRASES
+
+    # ---- 部品
+    def say(self, msg, sec=2.5):
+        self.toast = (msg, time.time() + sec)
+
+    def fit(self, d, xy, text, w, font, col):
+        text = str(text).replace("\n", " ")
+        if font.getlength(text) > w:
+            while text and font.getlength(text + "…") > w:
+                text = text[:-1]
+            text += "…"
+        d.text(xy, text, fill=col, font=font)
+
+    def wrap(self, text, font, w):
+        out = []
+        for para in text.split("\n"):
+            cur = ""
+            for ch in para:
+                if cur and font.getlength(cur + ch) > w:
+                    out.append(cur)
+                    cur = ""
+                cur += ch
+            out.append(cur)
+        return out
+
+    def pulse(self, d, x, y, st):
+        """鼓動: 動作中だけ脈打つ。応答なしは止まった輪"""
+        c = STATE_COL[st]
+        if st == "ok":
+            k = (math.sin(time.time() * math.pi) + 1) / 2
+            r = 5 + 4 * k
+            d.ellipse((x - r, y - r, x + r, y + r), outline=tuple(int(v * (1 - k * 0.7)) for v in c))
+            d.ellipse((x - 4, y - 4, x + 4, y + 4), fill=c)
+        else:
+            d.ellipse((x - 6, y - 6, x + 6, y + 6), outline=c, width=2)
+            if st == "dead":
+                d.line((x - 4, y - 4, x + 4, y + 4), fill=c, width=2)
+
+    def battery(self, d, x, y, wide=False):
+        v = self.dev
+        lv, live = v.level, v.state()[0] in ("ok", "wait")
+        usb = lv is not None and lv > 100
+        if not lv:
+            t, c = "—", NA
+        elif usb:
+            t, c = "給電中", CYAN
+        else:
+            t, c = f"{lv}%", BAD if lv <= 20 else WARN if lv <= 35 else FG
+        if not live:
+            c = NA                                            # 応答がない時の値は古いので色を落とす
+        d.rounded_rectangle((x, y + 4, x + 30, y + 19), 3, outline=c)
+        d.rectangle((x + 31, y + 9, x + 32, y + 14), fill=c)
+        if lv:
+            d.rectangle((x + 3, y + 7, x + 3 + int(24 * min(lv, 100) / 100), y + 16), fill=c)
+        d.text((x + 38, y - 1 if not usb else y + 2), t, fill=c, font=self.f16b if usb else self.f22b)
+        sub = f"{v.volt:.2f}V" if v.volt else ""
+        if usb:
+            sub += "  残量は充電後に"
+        elif live and len(v.batt) > 1:
+            sub += self.trend()
+        d.text((x, y + 21), sub, fill=SUB if live else NA, font=self.f10)
+
+    def trend(self):
+        pts = [(t, lv) for t, lv, _ in self.dev.batt if lv is not None and lv <= 100]
+        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 1800 or pts[0][1] - pts[-1][1] < 2:
+            return ""
+        h = pts[-1][1] / ((pts[0][1] - pts[-1][1]) / ((pts[-1][0] - pts[0][0]) / 3600))
+        return f"  残り約{h:.0f}時間" if h < 48 else f"  残り約{h / 24:.0f}日"
+
+    # ---- ホーム
+    def hex_base(self):
+        if self.sel not in self.hexes:
+            img = self.honey.copy()
+            for i, (cx, cy) in enumerate(self.POS):
+                on = i == self.sel
+                d = ImageDraw.Draw(img)
+                d.polygon(hexpts(cx, cy, self.R), fill=ACC_BG if on else (18, 21, 29))
+                if not on:
+                    d.polygon(hexpts(cx, cy, self.R), outline=(44, 50, 64), width=2)
+            glow_hex(img, *self.POS[self.sel], self.R, ACC)
+            self.hexes[self.sel] = img
+        return self.hexes[self.sel].copy()
+
+    def labels(self):
+        v = self.dev
+        st, word, _ = v.state()
+        r = v.rules()
+        heard = sum(1 for k, n in v.nodes.items() if k != v.my and time.time() - (n.get("heard") or 0) < 7200)
+        return [(word, STATE_COL[st]), (f"未読{v.unread}", ACC) if v.unread else (f"{len(v.messages)}件", SUB),
+                ("OK", ACC) if v.tx_block() is None else ("不可", NA), (f"{heard}台", ACC if heard else NA),
+                ("—", NA) if r is None else (("合格", ACC) if L.all_ok(r) else (f"{sum(not x[1] for x in r)}件違う", WARN)),
+                (v.link_name.split(" ")[0] if v.link == "接続" else "なし", ACC if v.link == "接続" else NA)]
+
+    def draw_home(self):
+        v, now = self.dev, time.time()
+        img = self.hex_base()
+        d = ImageDraw.Draw(img)
+        for i, ((_, name, _), (lab, col), (cx, cy)) in enumerate(zip(MODS, self.labels(), self.POS)):
+            on = i == self.sel
+            d.text((cx - self.f10b.getlength(name) / 2, cy - 14), name, fill=FG if on else SUB, font=self.f10b)
+            d.text((cx - self.f10.getlength(lab) / 2, cy + 1), lab, fill=col, font=self.f10)
+        d.text((6, 116), f"{self.sel + 1} {MODS[self.sel][1]}", fill=FG, font=self.f11b)
+        if v.leaking():
+            self.fit(d, (6, 132), "条件外で送信オン → 5 CHECK", 164, self.f10, WARN)
+        else:
+            self.fit(d, (6, 132), MODS[self.sel][2], 164, self.f10, FAINT)
+        # 右: T-Echo の生存・電池・5分間の鼓動
+        x0, x1 = 176, LCD_W - 4
+        st, word, age = v.state()
+        c = STATE_COL[st]
+        d.rounded_rectangle((x0, TOP_H + 3, x1, LCD_H - BOT_H - 3), 6, fill=(16, 19, 27), outline=c if st == "dead" else (34, 40, 52))
+        self.pulse(d, x0 + 14, TOP_H + 18, st)
+        d.text((x0 + 28, TOP_H + 5), word, fill=c, font=self.f16b)
+        self.fit(d, (x0 + 8, TOP_H + 27), f"応答 {ago(age)}" if age is not None else v.link_msg, x1 - x0 - 14, self.f10, SUB)
+        self.battery(d, x0 + 8, TOP_H + 41)
+        gx0, gx1, gy0, gy1 = x0 + 7, x1 - 7, TOP_H + 80, TOP_H + 112
+        d.rectangle((gx0, gy0, gx1, gy1), outline=(34, 40, 52), fill=(12, 14, 20))
+        d.text((gx0 + 3, gy0), "5分", fill=NA, font=self.f10)
+        base = gy1 - 5
+        d.line((gx0 + 1, base, gx1 - 1, base), fill=(44, 50, 64))
+        for t, kind in list(v.beats):
+            if now - t < 300:
+                x = gx1 - 2 - (now - t) / 300 * (gx1 - gx0 - 4)
+                h, col = {"dev": (7, ACC), "rx": (17, CYAN), "tx": (24, YEL)}[kind]
+                d.line((x, base, x, base - h), fill=col)
+        for i, (t, col) in enumerate((("応答", ACC), ("受信", CYAN), ("送信", YEL))):
+            x = gx0 + i * 42
+            d.rectangle((x, gy1 + 6, x + 3, gy1 + 11), fill=col)
+            d.text((x + 7, gy1 + 1), t, fill=SUB, font=self.f10)
+        return img
+
+    def move(self, a):
+        r, c = divmod(self.sel, 3)
+        if a in ("LEFT", "RIGHT"):
+            self.sel = r * 3 + (c + (1 if a == "RIGHT" else -1)) % 3
+        elif a in ("UP", "DOWN"):
+            self.sel = (1 - r) * 3 + c
+        elif a == "TAB":
+            self.sel = (self.sel + 1) % 6
+
+    # ---- 全体
+    def frame(self):
+        with self.dev.lock:
+            if self.view is None:
+                img = self.draw_home()
+            else:
+                img = Image.new("RGB", (LCD_W, LCD_H), BG)
+                self.view.draw(img, ImageDraw.Draw(img))
+            return self.chrome(img)
+
+    def chrome(self, img):
+        d = ImageDraw.Draw(img)
+        v = self.view
+        d.rectangle((0, 0, LCD_W, TOP_H - 1), fill=(0, 0, 0))
+        key = next((m for m in MODS if v is not None and VIEWS[m[0]] is type(v)), None)
+        title = f"ECHO › {key[1]}" if key else "HEXA ECHO"
+        d.text((5, 1), title, fill=ACC, font=self.f11b)
+        right = LCD_W - 5
+        if v is not None:                                     # どの画面でも、生きているかと電池は右上に出す
+            st, word, _ = self.dev.state()
+            lv = self.dev.level
+            if lv and st in ("ok", "wait"):
+                t = "給電" if lv > 100 else f"{lv}%"
+                right -= self.f10.getlength(t)
+                d.text((right, 3), t, fill=BAD if lv <= 20 else SUB, font=self.f10)
+                right -= 5
+            c = STATE_COL[st]
+            d.ellipse((right - 7, 6, right, 13), fill=c if st == "ok" else None, outline=c)
+            right -= 13
+        t = v.status() if v is not None else (self.dev.link_name or "v" + VERSION)
+        x = 5 + self.f11b.getlength(title) + 8
+        self.fit(d, (max(x, right - self.f10.getlength(t)), 3), t, right - x, self.f10, SUB)
+        d.rectangle((0, LCD_H - BOT_H, LCD_W, LCD_H), fill=(0, 0, 0))
+        self.fit(d, (4, LCD_H - BOT_H + 2), v.help if v is not None else "FXZC:選ぶ  1-6:直接  ENTER:開く  ESC:終了", LCD_W - 8, self.f10,
+                 (210, 210, 210))
+        msg, until = self.toast
+        if msg and time.time() < until:
+            w = min(int(self.f10.getlength(msg)) + 16, LCD_W - 8)
+            y = LCD_H - BOT_H - 20
+            d.rounded_rectangle(((LCD_W - w) // 2, y, (LCD_W + w) // 2, y + 17), 7, fill=(38, 46, 14), outline=ACC)
+            self.fit(d, ((LCD_W - w) // 2 + 8, y + 2), msg, w - 14, self.f10, (255, 255, 255))
+        return img
+
+    def ask(self, title, *lines):
+        img = Image.blend(self.frame(), Image.new("RGB", (LCD_W, LCD_H)), 0.65)
+        d = ImageDraw.Draw(img)
+        x0, y0, x1, y1 = 30, 36, LCD_W - 30, LCD_H - 30
+        d.rounded_rectangle((x0, y0, x1, y1), 8, fill=(26, 30, 38), outline=ACC, width=2)
+        rows = [(title, self.f14, FG)] + [(t, self.f10, SUB) for t in lines] + [("ENTER: はい    ESC: やめる", self.f12, ACC)]
+        step = (y1 - y0 - 14) / len(rows)
+        for i, (t, f, c) in enumerate(rows):
+            d.text(((LCD_W - f.getlength(t)) / 2, y0 + 8 + i * step), t, fill=c, font=f)
+        self.fb.show(img)
+        self.keys.flush(0.2)
+        while True:
+            for kind, val in self.keys.poll(0.5):
+                return val == "ENTER"
+
+    def toggle_tx(self):
+        v = self.dev
+        if not v.ready or not v.lora:
+            return self.say("T-Echo の設定を読めていません")
+        on = not v.lora.tx_enabled
+        if on and not L.all_ok(v.rules()):
+            return self.say("条件に合うまでオンにできません", 4)
+        if self.ask(f"T-Echo の送信を{'オン' if on else 'オフ'}にしますか?",
+                    "位置や電池の知らせも電波に出ます" if on else "受信はそのまま続きます"):
+            self.say(self.mgr.set_tx(on) or "書き込みました。T-Echo が再起動することがあります", 4)
+        return None
+
+    def save_link(self, kind, addr):
+        if not self.sim:
+            save_json(CFG + "/link.json", {"kind": kind, "addr": addr})
+
+    def open(self, name, **kw):
+        self.sel = next(i for i, m in enumerate(MODS) if m[0] == name)
+        self.view = VIEWS[name](self, **kw)
+
+    def on_key(self, kind, val):
+        if self.view is not None:
+            if self.view.key(kind, val) == "back":
+                self.view.leave()
+                self.view = None
+            return None
+        if val == "ESC":
+            return "quit" if self.ask("HEXA ECHO を終了しますか?", "T-Echo はそのまま動き続けます") else None
+        if val == "ENTER":
+            self.open(MODS[self.sel][0])
+        elif kind == "ACT":
+            self.move(val)
+        elif val in "123456":
+            self.open(MODS[int(val) - 1][0])
+        return None
+
+    def run(self):
+        self.keys.flush(0.4)
+        last, rev, prev = 0.0, -1, None
+        while True:
+            now = time.time()
+            st = self.dev.state()[0]
+            if prev == "ok" and st == "dead":
+                self.say("T-Echo から応答がありません", 6)
+                self.dev.log("bad", "応答がなくなりました")
+            elif prev == "dead" and st == "ok":
+                self.say("T-Echo が戻りました")
+            if st in ("ok", "dead"):
+                prev = st
+            fast = 0.25 if st == "ok" and (self.view is None or isinstance(self.view, StatusView)) else 0.5
+            if (self.dev.rev != rev and now - last > 0.12) or now - last > fast:
+                rev, last = self.dev.rev, now
+                self.fb.show(self.frame())
+            ev = self.keys.poll(0.05)
+            if not (self.view is not None and self.view.typing):
+                ev = nav(ev)
+            for kind, val in ev:
+                last = 0.0
+                if self.on_key(kind, val) == "quit":
+                    return
+
+
+def main():
+    ap = argparse.ArgumentParser(description="HEXA ECHO")
+    ap.add_argument("--probe", action="store_true", help="準備の確認だけ")
+    ap.add_argument("--check-font", action="store_true")
+    ap.add_argument("--port", help="USB のポートを直接指定 (例 /dev/ttyACM0)")
+    ap.add_argument("--ble", help="Bluetooth のアドレスを直接指定")
+    ap.add_argument("--debug-keys", action="store_true")
+    a = ap.parse_args()
+    if a.check_font:
+        return 0 if find_font(12)[1] else 1
+    if a.probe:
+        print("USB:", ", ".join(f"{p} ({n})" for p, n in L.usb_ports()) or "見つかりません")
+        try:
+            import bleak  # noqa: F401
+            print("BLE: bleak あり")
+        except ImportError:
+            print("BLE: bleak なし (USB だけ使えます)")
+        try:
+            clip_latest()
+            print("HEXA CLIP: つながります")
+        except (OSError, ValueError):
+            print("HEXA CLIP: つながりません (無くても使えます)")
+        print("フォント:", find_font(12)[1])
+        return 0
+    ln = load_json(CFG + "/link.json", {})
+    target = (("usb", a.port) if a.port else ("ble", a.ble) if a.ble else
+              (ln["kind"], ln.get("addr")) if ln.get("kind") in ("auto", "usb", "ble") else ("auto", None))
+    dev = L.Device(DATA + "/messages.json")
+    mgr = L.Manager(dev, target)
+    keys = Keys(find_keyboard(), debug=a.debug_keys)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    fb = None
+    try:
+        signal_launcher(signal.SIGSTOP)
+        fb = FrameBuffer()
+        mgr.start()
+        App(fb, keys, dev, mgr).run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        traceback.print_exc()
+        return 1
+    finally:
+        mgr.stop()
+        mgr.join(3)
+        keys.close()
+        if fb:
+            fb.clear()
+        signal_launcher(signal.SIGCONT)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

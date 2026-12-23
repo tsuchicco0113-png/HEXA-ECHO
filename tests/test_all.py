@@ -1,0 +1,235 @@
+"""python3 tests/test_all.py [画面を書き出すフォルダ]"""
+import os
+import random
+import signal
+import sys
+import tempfile
+import time
+
+sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")]
+import fake_techo as F  # noqa: E402
+import he_kana  # noqa: E402
+import he_link as L  # noqa: E402
+import he_proto as P  # noqa: E402
+import hexaecho as H  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else None
+n_ok = n_ng = 0
+signal.alarm(120)                                   # 止まったら終わらせる
+
+
+def t(name, cond, info=""):
+    global n_ok, n_ng
+    n_ok, n_ng = n_ok + bool(cond), n_ng + (not cond)
+    print("ok " if cond else "NG ", name, "" if cond else info)
+
+
+def until(fn, sec=5):
+    end = time.time() + sec
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+# ---- かな
+for src, want in (("tadaima", "ただいま"), ("gakkou", "がっこう"), ("konnichiha", "こんいちは"), ("konnnichiha", "こんにちは"), ("shashin", "しゃしん"),
+                  ("ra-men,", "らーめん、"), ("kyouhasamuine.", "きょうはさむいね。"), ("hon'ya", "ほんや"), ("jikan", "じかん"), ("matcha", "まっちゃ"),
+                  ("denpou", "でんぽう"), ("xtu", "っ"), ("12ji", "12じ")):
+    i = he_kana.Input()
+    for c in src:
+        i.key(c)
+    got = i.value()
+    if src == "konnichiha":
+        print("   参考:", src, "→", got)
+        continue
+    t(f"かな {src}", got == want, got)
+
+# ---- 枠と乱れた入力
+df = P.Deframer()
+got = []
+stream = b"boot\r\n\x94" + P.frame(b"abc") + b"\x94\x94\xc3\xff\xff" + P.frame(b"xyz") + b"tail"
+for b in stream:
+    got += df.feed(bytes([b]))
+t("枠: 1バイトずつ・偽の先頭", got == [b"abc", b"xyz"], got)
+dv = L.Device()
+rnd = random.Random(1)
+for _ in range(3000):
+    dv.handle(bytes(rnd.randrange(256) for _ in range(rnd.randrange(60))))
+base = P.enc(2, P.enc(1, 5, "x") + P.enc(4, P.enc(1, 67) + P.enc(2, P.enc(2, P.enc(1, 50) + P.enc(2, 3.9, "f")))))
+err = None
+try:
+    for _ in range(6000):
+        b = bytearray(base)
+        for _ in range(rnd.randrange(1, 4)):
+            b[rnd.randrange(len(b))] = rnd.randrange(256)
+        dv.handle(bytes(b))
+except Exception as e:
+    err = repr(e)
+t("壊れたデータで落ちない", err is None, err)
+
+# ---- 送信時間 (Semtech の式。SF9/125k 51バイト プリアンブル8 = 328.7ms が公開の計算機と一致)
+t("送信時間", abs(P.airtime_ms(51, 125, 9, 5, 8) - 328.7) < 1.0, P.airtime_ms(51, 125, 9, 5, 8))
+
+# ---- 判定
+fine = P.Lora(F.lora())
+t("判定: 合う", L.all_ok(L.check(7, "2.8.4.x", fine)))
+for name, hw, fw, lo in (("LongFast", 7, "2.8.4", F.lora(preset=0)), ("13dBm", 7, "2.8.4", F.lora(dbm=13)), ("出力未指定", 7, "2.8.4", F.lora(dbm=0)),
+                         ("スロット自動", 7, "2.8.4", F.lora(slot=0)), ("古い版", 7, "2.8.2", F.lora()), ("別の機種", 111, "2.8.4", F.lora()),
+                         ("周波数ずらし", 7, "2.8.4", F.lora(extra=P.enc(6, 0.1, "f"))), ("周波数直接指定が違う", 7, "2.8.4", F.lora(extra=P.enc(14, 922.0, "f")))):
+    t(f"判定: {name} は不可", not L.all_ok(L.check(hw, fw, P.Lora(lo))))
+t("判定: 古い版でも923.0を直接指定なら可", L.all_ok(L.check(7, "2.8.2", P.Lora(F.lora(slot=0, extra=P.enc(14, 923.0, "f"))))))
+raw = F.lora(preset=0, slot=0, dbm=13, extra=P.enc(105, 1) + P.enc(250, b"mirai"))
+lo = P.Lora(P.Lora(raw).changed(preset=10, slot=13, tx_power=4, tx_enabled=False))
+t("設定の書き戻し: 指定だけ変わる", (lo.preset, lo.slot, lo.tx_power, lo.tx_enabled, lo.region, lo.hop_limit) == (10, 13, 4, False, 5, 3))
+t("設定の書き戻し: 知らない項目が残る", P.parse(lo.raw).get(250) == b"mirai" and P.parse(lo.raw).get(105) == 1 and P.parse(lo.raw).get(13) == 1)
+
+# ---- 通し (本物の SerialLink を擬似端末につなぐ)
+L.HEARTBEAT_SEC = 0.5
+L.SEND_GAP = 0
+tmp = tempfile.mkdtemp()
+cur = [F.FakeTEcho()]
+cur[0].start()
+dev = L.Device(tmp + "/m.json")
+mgr = L.Manager(dev, ports=lambda: [(cur[0].path, "T-Echo")] if cur[0] else [])
+mgr.start()
+t("接続して設定を読む", until(lambda: dev.ready and dev.level == 78 and dev.stats))
+t("名前・版・機種", dev.name(F.P1) == "HEXA P1 屋根" and dev.fw.startswith("2.8.4") and dev.hw == 7)
+t("チャンネル名", dev.channel_name(0) == "LiteFast" and dev.channel_name(1) == "HEXA-RADIO", dev.channels)
+t("鼓動に返事", until(lambda: cur[0].beats >= 2) and dev.state()[0] == "ok")
+cur[0].pkt(F.P1, 1, "おかえり。きょうは寒いね".encode(), ch=1)
+t("受信と未読", until(lambda: dev.unread == 1) and dev.messages[-1]["text"].startswith("おかえり") and dev.messages[-1]["hops"] == 0)
+
+
+class FB:
+    img = None
+
+    def show(self, img):
+        self.img = img
+
+
+class Keys:
+    q = []
+
+    def poll(self, _t=0):
+        r, Keys.q = Keys.q[:1], Keys.q[1:]
+        return r
+
+    def flush(self, _s=0):
+        pass
+
+
+app = H.App(FB(), Keys(), dev, mgr, sim=True)
+app.phrases = H.PHRASES
+app.clip = lambda: "本日の土山は雪。峠道は凍結注意"
+app.scan = lambda: [("AA:BB:CC:DD:EE:FF", "GMCE_1cea", -58)]
+shots = []
+
+
+def snap(name):
+    im = app.frame()
+    shots.append((name, im.copy()))
+
+
+def press(*ks):
+    for k in ks:
+        for kind, val in ([("ACT", k)] if len(k) > 1 else [("CHAR", k)]):
+            app.on_key(kind, val)
+
+
+def typ(s):
+    for c in s:
+        app.on_key("CHAR", c)
+
+
+now = time.time()
+for i in range(29):
+    dev.beats.appendleft((now - 5 - i * 10, "dev"))
+for x in (40, 95, 170, 260):
+    dev.beats.append((now - x, "rx"))
+dev.beats.append((now - 120, "tx"))
+snap("home")
+press("1"); snap("status"); press("ESC")
+press("3"); snap("send_empty")
+typ("tadaima.ky"); snap("send_typing")
+press("BS", "BS", "RIGHT", "ENTER"); snap("send_confirm")
+t("確認を出してからでないと送らない", app.view.confirm and not any(g[0] == 1 for g in cur[0].got))
+press("ENTER")
+t("送信が届く", until(lambda: any(g[0] == 1 for g in cur[0].got)))
+g = [x for x in cur[0].got if x[0] == 1][-1]
+t("文・宛先・全員宛", g[1].decode() == "ただいま。" and g[2] == 1 and g[3][2] == P.BROADCAST, g)
+t("中継の確認", until(lambda: dev.messages[-1]["state"] == "relayed"))
+app.toast = ("", 0)
+snap("inbox"); press("DOWN", "ENTER"); snap("inbox_full"); press("ESC", "ESC")
+press("4"); snap("nodes"); press("ESC", "5"); snap("check_ok"); press("ESC")
+press("3", "DOWN"); t("CLIP から入る", app.draft.text.startswith("本日の土山")); app.toast = ("", 0); snap("send_clip")
+app.draft.set("あ" * 67); press("ENTER"); t("長すぎは確認に進まない", not app.view.confirm); app.draft.set(""); press("ESC")
+t("長すぎを送信側でも拒む", mgr.send_text("あ" * 67) is not None)
+
+# 送信オフ
+Keys.q = [("ACT", "ENTER")]
+press("5", "o")
+t("送信オフを書き込む", until(lambda: not P.Lora(cur[0].lora).tx_enabled))
+t("オフを読み直して反映", until(lambda: dev.ready and dev.lora and not dev.lora.tx_enabled, 8))
+t("オフなら送れない", mgr.send_text("x") == "T-Echo の送信がオフ", mgr.send_text("x"))
+app.toast = ("", 0); snap("check_off"); press("ESC")
+
+# 応答なし
+cur[0].mute = True
+L.ALIVE_SEC, L.WAIT_SEC = 1.0, 2.0
+t("黙ると応答待ち", until(lambda: dev.state()[0] == "wait"))
+t("黙り続けると応答なし", until(lambda: dev.state()[0] == "dead"))
+t("応答なしの間は送れない", "応答なし" in (mgr.send_text("x") or ""))
+snap("home_dead")
+cur[0].mute = False
+t("戻れば動作中", until(lambda: dev.state()[0] == "ok"))
+L.ALIVE_SEC, L.WAIT_SEC = 25, 60
+
+# 抜き差し → 条件外の T-Echo
+old, cur[0] = cur[0], None
+old.unplug()
+t("抜くと未接続", until(lambda: dev.state()[0] == "off"))
+app.toast = ("", 0); snap("home_off")
+cur[0] = F.FakeTEcho(lora_raw=F.lora(preset=0, slot=0, dbm=0), level=101)
+cur[0].start()
+t("挿すと自動でつながる", until(lambda: dev.ready, 8))
+t("条件外で送信オンを見つける", dev.leaking())
+t("条件外は送れない", (mgr.send_text("x") or "").startswith("条件外"), mgr.send_text("x"))
+t("条件外では何も電波に出していない", not any(g[0] == 1 for g in cur[0].got))
+snap("home_leak"); press("5"); snap("check_ng")
+Keys.q = [("ACT", "ESC")]
+press("a"); time.sleep(0.3)
+t("やめるなら書かない", not cur[0].got)
+Keys.q = [("ACT", "ENTER")]
+press("a"); app.toast = ("", 0)
+t("条件に合わせる", until(lambda: L.all_ok(dev.rules()), 8), dev.rules())
+press("ESC", "6", "b"); until(lambda: not app.view.busy); app.toast = ("", 0); snap("link"); press("ESC")
+
+# 古い版では自動で直さない
+old, cur[0] = cur[0], None
+old.unplug(); until(lambda: dev.state()[0] == "off")
+cur[0] = F.FakeTEcho(lora_raw=F.lora(preset=0, slot=0, dbm=0), fw="2.8.2.d5f1619", relay=False)
+cur[0].start(); until(lambda: dev.ready, 8)
+t("古い版は書き換えない", mgr.fix_lora() is not None and not cur[0].got)
+t("条件外で送信オンにできない", mgr.set_tx(True) is not None)
+t("送信オフは古い版でもできる", mgr.set_tx(False) is None and until(lambda: cur[0].got))
+d2 = L.Device(tmp + "/m.json")
+t("文は保存される", len(d2.messages) == len(dev.messages) and len(d2.messages) >= 2)
+
+# 描くのにかかる時間
+t0 = time.time()
+for _ in range(40):
+    app.frame()
+print(f"   参考: ホーム1枚 {(time.time() - t0) / 40 * 1000:.1f}ms")
+mgr.stop()
+print(f"\n{n_ok} ok / {n_ng} NG")
+if OUT:
+    from PIL import Image
+    os.makedirs(OUT, exist_ok=True)
+    cols = 3
+    sheet = Image.new("RGB", (cols * 650 - 10, -(-len(shots) // cols) * 350 - 10), (255, 255, 255))
+    for i, (_, im) in enumerate(shots):
+        sheet.paste(im.resize((640, 340), Image.NEAREST), (i % cols * 650, i // cols * 350))
+    sheet.save(os.path.join(OUT, "screens.png"))
+sys.exit(bool(n_ng))

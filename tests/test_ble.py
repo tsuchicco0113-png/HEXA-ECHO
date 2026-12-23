@@ -1,0 +1,74 @@
+"""bleak を模擬品に差し替えて BleLink と Manager を通す (本物の Bluetooth は使わない)"""
+import collections
+import os
+import sys
+import time
+import types
+
+sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")]
+import he_link as L  # noqa: E402
+import he_proto as P  # noqa: E402
+
+LORA = P.enc(1, 1) + P.enc(2, 10) + P.enc(7, 5) + P.enc(9, 1) + P.enc(10, 4) + P.enc(11, 13)
+SENT, LAST = [], []
+
+
+class BleakClient:
+    def __init__(self, addr, timeout=0, disconnected_callback=None):
+        self.box, self.cb, self.lost = collections.deque(), None, disconnected_callback
+        LAST.append(self)
+
+    async def connect(self):
+        pass
+
+    async def disconnect(self):
+        pass
+
+    async def start_notify(self, _u, cb):
+        self.cb = cb
+
+    async def read_gatt_char(self, _u):
+        return bytearray(self.box.popleft() if self.box else b"")
+
+    async def write_gatt_char(self, _u, b, response=False):
+        d = P.parse(b)
+        if 3 in d:
+            m = P.enc(1, 72) + P.enc(2, 3.9, "f") + P.enc(5, 500)
+            for num, body in ((3, P.enc(1, 9)), (13, P.enc(1, "2.8.4.x") + P.enc(9, 7)), (5, P.enc(6, LORA)),
+                              (4, P.enc(1, 9) + P.enc(2, P.enc(2, "echo")) + P.enc(6, m))):
+                self.box.append(P.enc(num, body))
+            self.box.append(P.enc(7, d[3]))
+        elif 7 in d:
+            self.box.append(P.enc(11, P.enc(2, 16)))
+        else:
+            SENT.append(d[1])
+
+
+sys.modules["bleak"] = types.SimpleNamespace(BleakClient=BleakClient)
+L.HEARTBEAT_SEC = 0.3
+dev = L.Device()
+mgr = L.Manager(dev, ("ble", "AA"))
+mgr.start()
+
+
+def until(fn, sec=5):
+    end = time.time() + sec
+    while time.time() < end and not fn():
+        time.sleep(0.02)
+    return fn()
+
+
+r = [("BLE: 設定を読む", until(lambda: dev.ready and dev.level == 72))]
+r.append(("BLE: 鼓動", until(lambda: len(dev.beats) >= 1) and dev.state()[0] == "ok"))
+c = LAST[-1]
+pk = P.enc(1, 5, "x") + P.enc(4, P.enc(1, 1) + P.enc(2, "BLEから")) + P.enc(12, -80)
+c.box.append(P.enc(2, pk))
+mgr.lnk.loop.call_soon_threadsafe(c.cb, None, b"\1\0\0\0")
+r.append(("BLE: 知らせで受信", until(lambda: dev.unread == 1)))
+r.append(("BLE: 送信", mgr.send_text("やあ") is None and until(lambda: len(SENT) == 1)))
+c.lost(c)
+r.append(("BLE: 切れたらつなぎ直す", until(lambda: len(LAST) == 2 and dev.ready, 6)))
+mgr.stop()
+for n, ok in r:
+    print("ok " if ok else "NG ", n)
+sys.exit(not all(ok for _, ok in r))

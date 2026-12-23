@@ -1,0 +1,617 @@
+"""T-Echo とのやりとり (USB シリアル / Bluetooth) と、機器の状態の記録"""
+import collections
+import errno
+import fcntl
+import glob
+import json
+import os
+import queue
+import random
+import re
+import select
+import struct
+import termios
+import threading
+import time
+
+import he_proto as P
+
+HEARTBEAT_SEC = 10                 # この間隔で声をかける。生きていれば queueStatus が返る
+ALIVE_SEC, WAIT_SEC = 25, 60       # 最後の応答からの秒数: 動作中 / 応答待ち / それ以上は応答なし
+SEND_GAP = 5                       # 続けて送る時の最短の間隔
+MAX_TEXT = 200                     # 1通の上限 (バイト)。Field Lab と同じ
+MSG_KEEP = 300
+
+# 送信を許す条件 (機種ごと)。数字の出どころは README の「送信の条件」
+RULES = {7: {"bw": 125, "freq": 923.0, "slot": 13, "dbm": 4}}
+SLOT_FW = (2, 8, 4)                # スロット13 = 923.0MHz と確かめた版 (これより古いと周波数の割り振りが違う)
+
+
+def fw_tuple(s):
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", s or "")
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+# ================================================================ 送信してよいかの判定
+def check(hw, fw, lora):
+    """[(項目, 合っているか, いまの値, 必要な値)]。設定が読めていなければ None"""
+    if lora is None or hw is None:
+        return None
+    r = RULES.get(hw)
+    out = [("機種", r is not None, P.HW.get(hw, f"機種{hw}"), "T-Echo")]
+    r = r or RULES[7]
+    out.append(("地域", lora.region == P.REGION_JP, "JP" if lora.region == P.REGION_JP else f"番号{lora.region}", "JP"))
+    out.append(("帯域幅", lora.bw == r["bw"], f"{lora.bw:g}kHz {lora.name}", f"{r['bw']}kHz"))
+    if lora.override_freq:
+        f = lora.override_freq
+        ok, now = abs(f - r["freq"]) < 0.0005, f"{f:.3f}MHz"
+    elif lora.slot == r["slot"]:
+        ok = fw_tuple(fw) >= SLOT_FW
+        now = "スロット13" + ("" if ok else " (古い版)")
+    else:
+        ok, now = False, f"スロット{lora.slot}" if lora.slot else "自動 (不明)"
+    if abs(lora.offset or 0) > 0.0001:
+        ok, now = False, now + " ずらし有"
+    out.append(("周波数", ok, now, f"{r['freq']:.1f}MHz"))
+    p = lora.tx_power
+    out.append(("出力", 0 < p <= r["dbm"], f"{p}dBm" if p else "最大 (未指定)", f"{r['dbm']}dBm以下"))
+    return out
+
+
+def all_ok(rules):
+    return bool(rules) and all(r[1] for r in rules)
+
+
+# ================================================================ 機器の状態
+class Device:
+    def __init__(self, store=None):
+        self.lock = threading.RLock()
+        self.store = store
+        self.rev = 0
+        self.link = "切断"               # 切断 / 接続中 / 接続
+        self.link_name = ""
+        self.link_msg = "T-Echo を探しています"
+        self.events = collections.deque(maxlen=60)       # (時刻, 種類, 文)
+        self.beats = collections.deque(maxlen=900)       # (時刻, 'dev'|'rx'|'tx')
+        self.batt = collections.deque(maxlen=720)        # (時刻, %, V)
+        self.messages = collections.deque(maxlen=MSG_KEEP)
+        self.unread = 0
+        self.last_seen = 0.0
+        self.last_rf = 0.0
+        self.reboots = 0
+        self.last_send = 0.0
+        self.alarm = ""
+        self.reset()
+        self.load()
+
+    def reset(self):
+        self.my = None
+        self.hw = self.fw = self.lora = None
+        self.signed = False
+        self.ready = False
+        self.nodes = {}
+        self.channels = {}
+        self.level = self.volt = self.uptime = self.ch_util = self.air_util = None
+        self.stats = {}
+        self.metrics_at = 0.0
+
+    # ---- 保存
+    def load(self):
+        try:
+            for m in json.load(open(self.store, encoding="utf-8")):
+                self.messages.append(m)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def save(self):
+        if not self.store:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.store), exist_ok=True)
+            tmp = self.store + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(list(self.messages), f, ensure_ascii=False)
+            os.replace(tmp, self.store)
+        except OSError as e:
+            self.log("warn", f"保存できません: {e.strerror}")
+
+    # ---- 参照
+    def log(self, kind, txt):
+        self.events.append((time.time(), kind, txt))
+        self.rev += 1
+
+    def state(self, now=None):
+        """('ok'|'wait'|'dead'|'off'|'load', 表示, 最後の応答からの秒)"""
+        now = now or time.time()
+        if self.link != "接続":
+            return "off", "未接続", None
+        age = now - self.last_seen if self.last_seen else None
+        if not self.ready:
+            return ("dead", "応答なし", age) if age is not None and age > WAIT_SEC else ("load", "読込中", age)
+        if age is None or age > WAIT_SEC:
+            return "dead", "応答なし", age
+        if age > ALIVE_SEC:
+            return "wait", "応答待ち", age
+        return "ok", "動作中", age
+
+    def rules(self):
+        return check(self.hw, self.fw, self.lora) if self.ready else None
+
+    def tx_block(self):
+        """送れない理由。送ってよければ None"""
+        st = self.state()
+        if st[0] != "ok":
+            return f"T-Echo が{st[1]}"
+        rules = self.rules()
+        if rules is None:
+            return "設定を読めていません"
+        bad = [r[0] for r in rules if not r[1]]
+        if bad:
+            return "条件外: " + "・".join(bad)
+        if not self.lora.tx_enabled:
+            return "T-Echo の送信がオフ"
+        return None
+
+    def leaking(self):
+        """条件に合わないのに送信がオン = T-Echo が自分で電波を出してしまう"""
+        r = self.rules()
+        return bool(r) and not all_ok(r) and self.lora.tx_enabled
+
+    def name(self, num):
+        n = self.nodes.get(num, {})
+        return n.get("name") or n.get("short") or f"!{num:08x}"
+
+    def channel_name(self, i):
+        c = self.channels.get(i)
+        if not c:
+            return f"ch{i}"
+        return c["name"] or (self.lora.name if self.lora and i == 0 else f"ch{i}")
+
+    def active_channels(self):
+        return [i for i, c in sorted(self.channels.items()) if c["role"]] or [0]
+
+    def airtime(self, nbytes):
+        lo = self.lora
+        return P.airtime_ms(P.on_air_bytes(nbytes, self.signed), lo.bw, lo.sf, lo.cr) if lo else 0.0
+
+    # ---- 受信
+    def handle(self, buf):
+        with self.lock:
+            now = time.time()
+            self.last_seen = now
+            if not self.beats or now - self.beats[-1][0] > 0.8 or self.beats[-1][1] != "dev":
+                self.beats.append((now, "dev"))
+            try:
+                fr = P.parse(buf)
+            except ValueError:
+                return
+            self.rev += 1
+            for num, fn in ((3, self._my), (4, self._node), (5, self._config), (13, self._meta), (10, self._channel),
+                            (2, self._packet), (11, self._queue)):
+                if num in fr and isinstance(fr[num], bytes):
+                    try:
+                        fn(P.parse(fr[num]), now)
+                    except (ValueError, TypeError, AttributeError, KeyError, struct.error):
+                        pass                          # 1件壊れていても続ける (番号は合うが型が違う物も含む)
+            if 7 in fr:
+                if not self.ready:
+                    self.log("ok", f"設定を読みました ({self.fw or '版不明'})")
+                self.ready = True
+            if fr.get(8):
+                self.reboots += 1
+                self.log("warn", "T-Echo が再起動しました")
+
+    def _my(self, d, now):
+        self.my = d.get(1)
+
+    def _meta(self, d, now):
+        self.fw = P.text(d.get(1)) or None
+        self.signed = bool(d.get(14))
+        self.hw = d.get(9, self.hw)
+
+    def _config(self, d, now):
+        if 6 in d:
+            self.lora = P.Lora(d[6])
+
+    def _channel(self, d, now):
+        s = P.parse(d.get(2, b""))
+        self.channels[d.get(1, 0)] = {"name": P.text(s.get(3)), "role": d.get(3, 0)}
+
+    def _user(self, num, d):
+        n = self.nodes.setdefault(num, {})
+        n["name"], n["short"], n["hw"] = P.text(d.get(2)), P.text(d.get(3)), d.get(5)
+        if num == self.my and d.get(5) and not self.hw:
+            self.hw = d[5]
+
+    def _node(self, d, now):
+        num = d.get(1)
+        if num is None:
+            return
+        n = self.nodes.setdefault(num, {})
+        if 2 in d:
+            self._user(num, P.parse(d[2]))
+        n["heard"] = max(d.get(5, 0), n.get("heard", 0))
+        if 4 in d:
+            n["snr"] = P.f32(d[4])
+        if 9 in d:
+            n["hops"] = d[9]
+        if 6 in d:
+            self._metrics(num, P.parse(d[6]), now if num == self.my else n["heard"], live=False)
+
+    def _metrics(self, num, m, at, live=True):
+        n = self.nodes.setdefault(num, {})
+        n["level"], n["volt"] = m.get(1), P.f32(m.get(2))
+        if num != self.my:
+            return
+        up = m.get(5)
+        if live and up is not None and self.uptime is not None and up + 5 < self.uptime:
+            self.reboots += 1
+            self.log("warn", "T-Echo が再起動していました")
+        self.level, self.volt = m.get(1), P.f32(m.get(2))
+        self.uptime = up if up is not None else self.uptime
+        self.ch_util, self.air_util = P.f32(m.get(3)), P.f32(m.get(4))
+        self.metrics_at = at
+        if live and self.volt:
+            self.batt.append((at, self.level, self.volt))
+        low = self.level is not None and 0 < self.level <= 20
+        if low and self.alarm != "low":
+            self.log("bad", f"電池が残り{self.level}%")
+        self.alarm = "low" if low else ""
+
+    def _queue(self, d, now):
+        pid = d.get(4)
+        m = self._sent(pid) if pid else None
+        if m and m["state"] == "sending":
+            if d.get(1):
+                m["state"], m["why"] = "ng", f"T-Echo が受け付けず (コード{P.i32(d[1])})"
+                self.log("bad", m["why"])
+            else:
+                m["state"] = "queued"
+                self.beats.append((now, "tx"))
+            self.save()
+
+    def _sent(self, pid):
+        for m in reversed(self.messages):
+            if m["dir"] == "out" and m["id"] == pid:
+                return m
+        return None
+
+    def _packet(self, d, now):
+        src = d.get(1, 0)
+        rssi, snr = P.i32(d.get(12)), P.f32(d.get(8))
+        mine = src in (0, self.my)
+        if not mine:
+            n = self.nodes.setdefault(src, {})
+            n["heard"] = int(now)
+            if not d.get(14):                                   # MQTT 経由は電波で聞いたことにしない
+                self.last_rf = now
+                self.beats.append((now, "rx"))
+                n["rssi"], n["snr"] = rssi, snr
+                if d.get(15):
+                    n["hops"] = max(d[15] - d.get(9, 0), 0)
+        if 4 not in d:
+            return
+        data = P.parse(d[4])
+        port, body = data.get(1, 0), data.get(2, b"")
+        if port == P.PORT_TEXT and not mine:
+            hops = self.nodes[src].get("hops")
+            self.messages.append({"dir": "in", "t": now, "id": d.get(6), "from": src, "name": self.name(src),
+                                  "ch": d.get(3, 0), "dm": d.get(2) == self.my, "text": P.text(body),
+                                  "rssi": rssi, "snr": snr, "hops": hops})
+            self.unread += 1
+            self.log("rx", f"{self.name(src)}: {P.text(body)}")
+            self.save()
+        elif port == P.PORT_NODEINFO:
+            self._user(src, P.parse(body))
+        elif port == P.PORT_TELEMETRY:
+            t = P.parse(body)
+            if 2 in t:
+                self._metrics(self.my if mine else src, P.parse(t[2]), now)
+            if 6 in t and mine:
+                s = P.parse(t[6])
+                self.stats = {"tx": s.get(4, 0), "rx": s.get(5, 0), "bad": s.get(6, 0), "online": s.get(7, 0),
+                              "dropped": s.get(14, 0), "noise": P.i32(s.get(15, 0))}
+        elif port == P.PORT_ROUTING and 6 in data:
+            m = self._sent(data[6])
+            if m and m["state"] in ("sending", "queued"):
+                err = P.parse(body).get(3, 0)
+                m["state"] = "ng" if err and err != 5 else ("alone" if err == 5 else "relayed")
+                m["why"] = P.ROUTING_ERR.get(err, f"エラー{err}") if err else ""
+                self.log("ok" if m["state"] == "relayed" else "warn",
+                         "送信が中継されました" if m["state"] == "relayed" else f"送信: {m['why']}")
+                self.save()
+
+
+# ================================================================ 通信路
+def usb_ports():
+    """[(パス, 名前)] T-Echo らしい物を先に"""
+    out = []
+    for dev in sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")):
+        base = f"/sys/class/tty/{os.path.basename(dev)}/device/.."
+        try:
+            name = open(base + "/product").read().strip()
+        except OSError:
+            name = "USB シリアル"
+        out.append((dev, name))
+    return sorted(out, key=lambda p: (not re.search(r"t-?echo|eink|lilygo|meshtastic", p[1], re.I), "ACM" not in p[0], p[0]))
+
+
+class SerialLink:
+    kind = "USB"
+
+    def __init__(self, path):
+        self.path = path
+        # 速度は 115200 固定。1200 にすると T-Echo が書き込みモードに入るので絶対に使わない
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            a = termios.tcgetattr(self.fd)
+            a[0], a[1], a[3] = 0, 0, 0
+            a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            a[4] = a[5] = termios.B115200
+            a[6][termios.VMIN], a[6][termios.VTIME] = 0, 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, a)
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCEXCL)
+                fcntl.ioctl(self.fd, 0x5416, struct.pack("I", 0x002))      # TIOCMBIS DTR: 立てないと返事が来ない
+            except OSError:
+                pass
+            self.write(None)
+        except Exception:
+            os.close(self.fd)
+            raise
+        self.df = P.Deframer()
+
+    def write(self, payload):
+        data = P.frame(payload) if payload is not None else b"\xc3" * 32    # 眠っていても枠がそろうように
+        end = time.time() + 2
+        while data:
+            _, w, _ = select.select([], [self.fd], [], max(0, end - time.time()))
+            if not w:
+                raise OSError(errno.ETIMEDOUT, "書き込みが進みません")
+            data = data[os.write(self.fd, data):]
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return []
+        data = os.read(self.fd, 4096)
+        if not data:
+            raise OSError(errno.ENODEV, "USB が外れました")
+        return self.df.feed(data)
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+BLE_SERVICE = "6ba1b218-15a8-461f-9fa8-5dcae273eafd"
+BLE_TO, BLE_FROM = "f75c76d2-129e-4dad-a1dd-7866124401e7", "2c55e69e-4993-11ed-b878-0242ac120002"
+BLE_NUM = "ed9da18c-a800-4f66-a670-aa7547e34453"
+
+
+class BleLink:
+    """bleak で接続。asyncio は専用スレッドに閉じ込め、外からは SerialLink と同じ形で使う"""
+    kind = "BLE"
+
+    def __init__(self, addr):
+        import asyncio
+        from bleak import BleakClient
+        self.aio, self.q, self.err = asyncio, queue.Queue(), None
+        self.loop = asyncio.new_event_loop()
+        self.th = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.th.start()
+        self.client = BleakClient(addr, timeout=20, disconnected_callback=lambda _c: self._lost())
+        try:
+            self._run(self._open(), 30)
+        except BaseException:
+            self.close()
+            raise
+
+    def _lost(self):
+        self.err = "Bluetooth が切れました"
+
+    def _run(self, coro, timeout):
+        return self.aio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
+
+    async def _open(self):
+        self.gate = self.aio.Lock()
+        await self.client.connect()
+        await self.client.start_notify(BLE_NUM, lambda *_: self.loop.create_task(self._drain()))
+
+    async def _drain(self):
+        try:
+            async with self.gate:
+                while True:
+                    b = bytes(await self.client.read_gatt_char(BLE_FROM))
+                    if not b:
+                        return
+                    self.q.put(b)
+        except Exception as e:
+            self.err = str(e) or type(e).__name__
+
+    async def _write(self, payload):
+        await self.client.write_gatt_char(BLE_TO, payload, response=True)
+        await self._drain()
+
+    def write(self, payload):
+        self._run(self._write(payload), 20)
+
+    def read(self, timeout):
+        out = []
+        try:
+            out.append(self.q.get(timeout=timeout))
+            while True:
+                out.append(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        if self.err and not out:
+            raise OSError(errno.ENODEV, self.err)
+        return out
+
+    def close(self):
+        try:
+            self._run(self.client.disconnect(), 5)
+        except Exception:
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+def ble_scan(sec=6):
+    """[(アドレス, 名前, RSSI)] Meshtastic の機器だけ"""
+    import asyncio
+    from bleak import BleakScanner
+
+    async def go():
+        found = await BleakScanner.discover(timeout=sec, return_adv=True, service_uuids=[BLE_SERVICE])
+        return [(d.address, a.local_name or d.name or "(名前なし)", a.rssi) for d, a in found.values()]
+    return sorted(asyncio.run(go()), key=lambda x: -(x[2] or -999))
+
+
+# ================================================================ つなぎ続ける係
+class Manager(threading.Thread):
+    """target: ('auto', None) / ('usb', path) / ('ble', addr)。切れたら自動でつなぎ直す"""
+
+    def __init__(self, dev, target=("auto", None), ports=usb_ports):
+        super().__init__(daemon=True)
+        self.dev, self.target, self.ports = dev, target, ports
+        self.out = queue.Queue()
+        self.stop_ev = threading.Event()
+        self.kick = threading.Event()
+        self.lnk = None
+
+    def retarget(self, kind, addr):
+        self.target = (kind, addr)
+        self.kick.set()
+
+    def _open(self):
+        kind, addr = self.target
+        if kind == "ble":
+            self.dev.link_msg = "Bluetooth でつないでいます"
+            return BleLink(addr), addr
+        ports = self.ports()
+        if kind == "usb":
+            ports = [p for p in ports if p[0] == addr]
+        if not ports:
+            raise OSError(errno.ENODEV, "T-Echo が見つかりません")
+        return SerialLink(ports[0][0]), ports[0][1]
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            self.kick.clear()
+            why = ""
+            try:
+                self.dev.link = "接続中"
+                self.dev.rev += 1
+                self.lnk, name = self._open()
+                self._session(name)
+            except ImportError:
+                why = "bleak がありません (sh install.sh)"
+            except OSError as e:
+                why = {errno.EACCES: "権限がありません (再起動で反映)", errno.EBUSY: "他のアプリが T-Echo を使用中",
+                       errno.EIO: "USB が外れました"}.get(e.errno) or e.strerror or str(e)
+            except Exception as e:                              # bleak の例外など。落とさず出して再試行
+                why = str(e) or type(e).__name__
+            was = self.dev.link == "接続"
+            if self.lnk:
+                self.lnk.close()
+                self.lnk = None
+            with self.dev.lock:
+                self.dev.link, self.dev.link_msg = "切断", why or "つなぎ直します"
+                self.dev.ready = False                          # 前の機器の設定で判定しない
+                if was:
+                    self.dev.log("bad", f"切断: {self.dev.link_msg}")
+                    for m in self.dev.messages:
+                        if m["dir"] == "out" and m["state"] == "sending":
+                            m["state"], m["why"] = "ng", "切断された"
+                self.dev.rev += 1
+            self.kick.wait(2)
+
+    def _session(self, name):
+        d = self.dev
+        with d.lock:
+            d.reset()
+            d.link, d.link_name, d.link_msg = "接続", f"{self.lnk.kind} {name}", ""
+            d.last_seen = 0.0
+            d.log("ok", f"接続: {d.link_name}")
+        while not self.out.empty():                             # 前の接続で残った送信は流さない
+            self.out.get_nowait()
+        opened = next_beat = asked = time.time()
+        next_beat += HEARTBEAT_SEC
+        self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
+        while not self.stop_ev.is_set() and not self.kick.is_set():
+            for b in self.lnk.read(0.1):
+                d.handle(b)
+            now = time.time()
+            while not self.out.empty():
+                at, payload = self.out.get_nowait()
+                if at > now:
+                    self.out.put((at, payload))
+                    break
+                self.lnk.write(payload)
+            if now >= next_beat:
+                next_beat = now + HEARTBEAT_SEC
+                self.lnk.write(P.heartbeat())
+            if not d.ready and now - asked > 15:                # 設定が来ない時は聞き直す
+                asked = now
+                self.lnk.write(P.want_config(random.randint(1, 0x7FFFFFFF)))
+            if self.target[0] == "auto" and not d.last_seen and now - opened > 20:
+                raise OSError(errno.ENODEV, "返事がありません (Meshtastic ではない?)")
+
+    def stop(self):
+        self.stop_ev.set()
+        self.kick.set()
+
+    # ---- 操作
+    def send_text(self, txt, ch=0):
+        """送る。送れない時は理由を返す (成功は None)"""
+        d = self.dev
+        raw = txt.encode()
+        if not raw:
+            return "文章が空です"
+        if len(raw) > MAX_TEXT:
+            return f"長すぎます ({len(raw)}/{MAX_TEXT}バイト)"
+        with d.lock:
+            why = d.tx_block()
+            if why:
+                return why
+            if d.airtime(len(raw)) >= 4000:
+                return "1回4秒を超えます"
+            now = time.time()
+            if now - d.last_send < SEND_GAP:
+                return "少し間をあけてください"
+            d.last_send = now
+            pid = random.randint(1, 0xFFFFFFFE)
+            d.messages.append({"dir": "out", "t": now, "id": pid, "ch": ch, "text": txt, "state": "sending", "why": ""})
+            d.rev += 1
+            d.save()
+            self.out.put((0, P.packet(P.BROADCAST, P.PORT_TEXT, raw, pid, ch, want_ack=True, hop_limit=d.lora.hop_limit)))
+        return None
+
+    def _set_lora(self, what, **kw):
+        d = self.dev
+        with d.lock:
+            if d.state()[0] != "ok" or not d.lora or not d.my:
+                return "T-Echo の設定を読めていません"
+            self.out.put((0, P.admin_set_lora(d.my, d.lora.changed(**kw), random.randint(1, 0xFFFFFFFE))))
+            self.out.put((time.time() + 4, P.want_config(random.randint(1, 0x7FFFFFFF))))   # 再起動しない時も読み直す
+            d.log("warn", what)
+        return None
+
+    def set_tx(self, on):
+        if on:
+            rules = self.dev.rules()
+            if not all_ok(rules):
+                return "条件に合うまでオンにできません"
+        return self._set_lora("送信" + ("オン" if on else "オフ") + "を書き込みました", tx_enabled=on)
+
+    def fix_lora(self):
+        d = self.dev
+        r = RULES.get(d.hw)
+        if not r:
+            return "この機種の条件が登録されていません"
+        if fw_tuple(d.fw) < SLOT_FW:
+            return "ファームが古いです。更新してから"
+        return self._set_lora("条件に合う設定を書き込みました", use_preset=True, preset=P.LITE_FAST, region=P.REGION_JP,
+                              tx_power=r["dbm"], slot=r["slot"], offset=0.0, override_freq=0.0)
