@@ -14,6 +14,7 @@ import termios
 import threading
 import time
 
+import he_batt
 import he_gps as G
 import he_proto as P
 
@@ -27,7 +28,12 @@ OFF_SEC = 40                       # 電源を切る指示から、これだけ�
 LBT_DBM = -80                      # 送る直前にこれ以上の電波や雑音があると、T-Echo は空くまで待つ (ファームの定数)
 
 # 送信を許す条件 (機種ごと)。数字の出どころは README の「送信の条件」
-RULES = {7: {"bw": 125, "freq": 923.0, "slot": 13, "dbm": 4}}
+RULES = {
+    7: {"name": "T-Echo", "bw": 125, "freq": 923.0, "slot": 13, "dbm": 4},        # 211-241002  3mW = 4.8dBm
+    95: {"name": "P1", "bw": 125, "freq": 923.0, "slot": 13, "dbm": 10},          # 201-250230  10mW = 10dBm
+    111: {"name": "C6L", "bw": 125, "freq": 923.0, "slot": 13, "dbm": 6},         # 211-250603  5.0mW = 6.99dBm。7dBm は 5.01mW でわずかに超える
+}
+SAFE_DBM = 4                       # 出力が条件外の時に書き込む値。どの機種の上限も超えない
 SLOT_FW = (2, 8, 4)                # スロット13 = 923.0MHz と確かめた版 (これより古いと周波数の割り振りが違う)
 
 
@@ -42,7 +48,7 @@ def check(hw, fw, lora):
     if lora is None or hw is None:
         return None
     r = RULES.get(hw)
-    out = [("機種", r is not None, P.HW.get(hw, f"機種{hw}"), "T-Echo")]
+    out = [("機種", r is not None, r["name"] if r else P.HW.get(hw, f"機種{hw}"), "/".join(x["name"] for x in RULES.values()))]
     r = r or RULES[7]
     out.append(("地域", lora.region == P.REGION_JP, "JP" if lora.region == P.REGION_JP else f"番号{lora.region}", "JP"))
     out.append(("帯域幅", lora.bw == r["bw"], f"{lora.bw:g}kHz {lora.name}", f"{r['bw']}kHz"))
@@ -68,10 +74,14 @@ def all_ok(rules):
 
 # ================================================================ 機器の状態
 # ファームの標準の放電カーブ (Power.h の OCV_ARRAY)。100%, 90%, … 0% の電圧
-OCV = (4.19, 4.05, 3.99, 3.89, 3.80, 3.72, 3.63, 3.53, 3.42, 3.30, 3.10)
+OCV_STD = (4.19, 4.05, 3.99, 3.89, 3.80, 3.72, 3.63, 3.53, 3.42, 3.30, 3.10)
 
 
-def volt_pct(v):
+OCV_BY_HW = {95: (4.20, 3.986, 3.922, 3.812, 3.734, 3.645, 3.527, 3.42, 3.281, 3.15, 2.986)}       # P1 (seeed_solar_node)
+
+
+def volt_pct(v, hw=None):
+    OCV = OCV_BY_HW.get(hw, OCV_STD)
     if not v or v < OCV[-1] - 0.5:                            # 電池なし・測れていない
         return None
     if v >= OCV[0]:
@@ -92,7 +102,9 @@ class Device:
         self.link_msg = "T-Echo を探しています"
         self.events = collections.deque(maxlen=60)       # (時刻, 種類, 文)
         self.beats = collections.deque(maxlen=900)       # (時刻, 'dev'|'rx'|'tx')
-        self.batt = collections.deque(maxlen=720)        # (時刻, %, V)
+        self.batt = he_batt.History()
+        self.who = "T-Echo"                              # つないでいる (最後につないだ) 機器の呼び名
+        self.arrived = 0                                 # 届いた文の数 (音を鳴らす合図)
         self.messages = collections.deque(maxlen=MSG_KEEP)
         self.unread = 0
         self.last_seen = 0.0
@@ -165,7 +177,7 @@ class Device:
         """送れない理由。送ってよければ None"""
         st = self.state()
         if st[0] != "ok":
-            return f"T-Echo が{st[1]}"
+            return f"{self.who} が{st[1]}"
         rules = self.rules()
         if rules is None:
             return "設定を読めていません"
@@ -173,7 +185,7 @@ class Device:
         if bad:
             return "条件外: " + "・".join(bad)
         if not self.lora.tx_enabled:
-            return "T-Echo の送信がオフ"
+            return f"{self.who} の送信がオフ"
         return None
 
     def noise(self):
@@ -230,15 +242,23 @@ class Device:
                 self.ready = True
             if fr.get(8):
                 self.reboots += 1
-                self.log("warn", "T-Echo が再起動しました")
+                self.log("warn", f"{self.who} が再起動しました")
 
     def _my(self, d, now):
         self.my = d.get(1)
+        if self.my != self.batt.num:                          # 別の機器につなぎ替えた: 前の機器の記録を混ぜない
+            if self.batt.num is not None:
+                self.reboots, self.last_rf, self.alarm = 0, 0.0, ""
+                self.beats.clear()
+            self.batt.use(self.my, now)
 
     def _meta(self, d, now):
         self.fw = P.text(d.get(1)) or None
         self.signed = bool(d.get(14))
         self.hw = d.get(9, self.hw)
+        if self.hw:
+            self.who = RULES[self.hw]["name"] if self.hw in RULES else P.HW.get(self.hw, f"機種{self.hw}")
+            self.track.by = "" if self.hw == 7 else f"_by{self.my or 0:08x}"
 
     def _config(self, d, now):
         if 6 in d:
@@ -327,7 +347,7 @@ class Device:
 
     def charge_est(self):
         """USB 給電中はファームが%の代わりに 101 を返すので、電圧から見積もる。充電中は電圧が上がり、多めに出る"""
-        return volt_pct(self.volt) if self.level is not None and self.level > 100 else None
+        return volt_pct(self.volt, self.hw) if self.level is not None and self.level > 100 else None
 
     def _metrics(self, num, m, at, live=True):
         n = self.nodes.setdefault(num, {})
@@ -337,13 +357,13 @@ class Device:
         up = m.get(5)
         if live and up is not None and self.uptime is not None and up + 5 < self.uptime:
             self.reboots += 1
-            self.log("warn", "T-Echo が再起動していました")
+            self.log("warn", f"{self.who} が再起動していました")
         self.level, self.volt = m.get(1), P.f32(m.get(2))
         self.uptime = up if up is not None else self.uptime
         self.ch_util, self.air_util = P.f32(m.get(3)), P.f32(m.get(4))
         self.metrics_at = at
         if live and self.volt:
-            self.batt.append((at, self.level, self.volt))
+            self.batt.add(at, self.level, self.volt)
         low = self.level is not None and 0 < self.level <= 20
         if low and self.alarm != "low":
             self.log("bad", f"電池が残り{self.level}%")
@@ -354,7 +374,7 @@ class Device:
         m = self._sent(pid) if pid else None
         if m and m["state"] == "sending":
             if d.get(1):
-                m["state"], m["why"] = "ng", f"T-Echo が受け付けず (コード{P.i32(d[1])})"
+                m["state"], m["why"] = "ng", f"{self.who} が受け付けず (コード{P.i32(d[1])})"
                 self.log("bad", m["why"])
             else:
                 m["state"] = "queued"
@@ -391,11 +411,14 @@ class Device:
         data = P.parse(d[4])
         port, body = data.get(1, 0), data.get(2, b"")
         if port == P.PORT_TEXT and not mine:
+            if d.get(6) and any(m["dir"] == "in" and m.get("from") == src and m["id"] == d[6] for m in self.messages):
+                return                                         # 機器をつなぎ替えると、同じ文をもう一度渡される
             hops = self.nodes[src].get("hops")
             self.messages.append({"dir": "in", "t": now, "id": d.get(6), "from": src, "name": self.name(src),
                                   "ch": d.get(3, 0), "dm": d.get(2) == self.my, "text": P.text(body),
                                   "rssi": rssi, "snr": snr, "hops": hops})
             self.unread += 1
+            self.arrived += 1
             self.log("rx", f"{self.name(src)}: {P.text(body)}")
             self.save()
         elif port == P.PORT_POSITION:
@@ -432,7 +455,7 @@ def usb_ports():
         except OSError:
             name = "USB シリアル"
         out.append((dev, name))
-    return sorted(out, key=lambda p: (not re.search(r"t-?echo|eink|lilygo|meshtastic", p[1], re.I), "ACM" not in p[0], p[0]))
+    return sorted(out, key=lambda p: (not re.search(r"t-?echo|eink|lilygo|meshtastic|seeed|solar", p[1], re.I), "ACM" not in p[0], p[0]))
 
 
 class SerialLink:
@@ -608,7 +631,7 @@ class Manager(threading.Thread):
             except ImportError:
                 why = "bleak がありません (sh install.sh)"
             except OSError as e:
-                why = {errno.EACCES: "権限がありません (再起動で反映)", errno.EBUSY: "他のアプリが T-Echo を使用中",
+                why = {errno.EACCES: "権限がありません (再起動で反映)", errno.EBUSY: "他のアプリが使用中",
                        errno.EIO: "USB が外れました"}.get(e.errno) or e.strerror or str(e)
             except Exception as e:                              # bleak の例外など。落とさず出して再試行
                 why = str(e) or type(e).__name__
@@ -701,8 +724,10 @@ class Manager(threading.Thread):
     def power_off(self):
         d = self.dev
         with d.lock:
+            if d.hw != 7:
+                return f"{d.who} はここからは切れません (離れた所で入れ直せないため)"
             if d.state()[0] != "ok" or not d.my:
-                return "T-Echo とつながっていません"
+                return f"{d.who} とつながっていません"
             d.off_req = time.time()
             self.out.put((0, P.admin_shutdown(d.my, 2, random.randint(1, 0xFFFFFFFE))))
             d.log("warn", "電源を切る指示を出しました")
@@ -712,7 +737,7 @@ class Manager(threading.Thread):
         d = self.dev
         with d.lock:
             if d.state()[0] != "ok" or not d.lora or not d.my:
-                return "T-Echo の設定を読めていません"
+                return f"{d.who} の設定を読めていません"
             self.out.put((0, P.admin_set_lora(d.my, d.lora.changed(**kw), random.randint(1, 0xFFFFFFFE))))
             self.out.put((time.time() + 4, P.want_config(random.randint(1, 0x7FFFFFFF))))   # 再起動しない時も読み直す
             d.log("warn", what)
@@ -732,5 +757,6 @@ class Manager(threading.Thread):
             return "この機種の条件が登録されていません"
         if fw_tuple(d.fw) < SLOT_FW:
             return "ファームが古いです。更新してから"
+        p = d.lora.tx_power if d.lora else 0
         return self._set_lora("条件に合う設定を書き込みました", use_preset=True, preset=P.LITE_FAST, region=P.REGION_JP,
-                              tx_power=r["dbm"], slot=r["slot"], offset=0.0, override_freq=0.0)
+                              tx_power=p if 0 < p <= r["dbm"] else SAFE_DBM, slot=r["slot"], offset=0.0, override_freq=0.0)

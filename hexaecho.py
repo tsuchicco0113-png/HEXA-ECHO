@@ -17,11 +17,12 @@ from PIL import Image, ImageDraw
 
 import he_gps as G
 import he_kana
+import he_sound
 import he_link as L
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -33,11 +34,12 @@ STATE_COL = {"ok": ACC, "wait": YEL, "dead": BAD, "off": NA, "load": CYAN}
 DATA = os.path.expanduser("~/.local/share/hexaecho")
 CFG = os.path.expanduser("~/.config/hexaecho")
 CLIP_URL = "http://127.0.0.1:8080/api/latest"
+GONE_SEC = 20                        # 切断がこれだけ続いたら音で知らせる
 TEST_N, TEST_GAP = 3, 20             # テスト送信: 何通を何秒おきに
 PHRASES = ["ただいま", "もうすぐ帰るね", "ごはんだよ", "おやすみ", "テストです", "了解"]
 
 MODS = [("status", "STATUS", "稼働状態をくわしく"), ("inbox", "INBOX", "届いた文を読む"), ("send", "SEND", "文を打って送る"),
-        ("nodes", "NODES", "聞こえた相手の一覧"), ("check", "CHECK", "送信の条件と設定"), ("link", "LINK", "T-Echo とのつなぎ方"),
+        ("nodes", "NODES", "聞こえた相手の一覧"), ("check", "CHECK", "送信の条件と設定"), ("link", "LINK", "つなぐ機器をえらぶ"),
         ("gps", "GPS", "測位・距離・記録")]
 
 
@@ -109,7 +111,7 @@ class View:
 
 
 class StatusView(View):
-    help = "O:送信  T:テスト送信  P:電源を切る  R:読み直す  ESC:戻る"
+    help = "O:送信 T:テスト B:電池 P:電源 R:読直し ESC:戻る"
 
     def status(self):
         if self.app.test:
@@ -126,6 +128,8 @@ class StatusView(View):
             self.app.toggle_test()
         elif val in ("p", "P"):
             self.app.power_off()
+        elif val in ("b", "B"):
+            self.app.view = BattView(self.app)
         return super().key(kind, val)
 
     def draw(self, img, d):
@@ -156,6 +160,75 @@ class StatusView(View):
         for i, (t, kind, txt) in enumerate(list(v.events)[-2:][::-1]):
             d.text((6, y + 2 + i * 13), time.strftime("%H:%M:%S", time.localtime(t)), fill=FAINT, font=a.f10)
             a.fit(d, (58, y + 2 + i * 13), txt, LCD_W - 64, a.f10, cols.get(kind, SUB))
+
+
+class BattView(View):
+    title = "電池"
+    help = "←→:表示の長さ  ESC:戻る"
+    SPANS = (3, 6, 12, 24, 48)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.i = 1
+
+    def status(self):
+        return self.dev.who
+
+    def key(self, kind, val):
+        if val in ("LEFT", "RIGHT"):
+            self.i = max(0, min(len(self.SPANS) - 1, self.i + (1 if val == "RIGHT" else -1)))
+        elif val == "ESC":
+            self.app.view = StatusView(self.app)
+        return None
+
+    def draw(self, img, d):
+        a, v, now = self.app, self.dev, time.time()
+        hrs = self.SPANS[self.i]
+        # 給電中の点は電圧からの見積もりで描く
+        pts = [(t, L.volt_pct(vv, v.hw) if lv > 100 else lv, lv > 100) for t, lv, vv in v.batt.pts if now - t < hrs * 3600]
+        pts = [p for p in pts if p[1] is not None]
+        a.battery(d, 6, Y0 - 1, wide=True, trend=False)
+        left, rate = v.batt.left(now), v.batt.rate(now)
+        big, sub = "計測中", "30分ほどで減り方が分かります"
+        if v.state()[0] not in ("ok", "wait"):
+            big, sub = "—", "つながっていません"
+        elif v.level is not None and v.level > 100:
+            big, sub = "給電中", "抜くと残り時間を見積もります"
+        elif left is not None:
+            big, sub = f"あと約{left:.0f}時間" if left < 48 else f"あと約{left / 24:.0f}日", f"1時間に {-rate[0]:.1f}% 減 (直近{span(rate[1])})"
+        elif rate and rate[0] * rate[1] / 3600 >= 2:
+            big, sub = "増えています", f"1時間に {rate[0]:.1f}% 増"
+        elif rate:
+            big, sub = "ほぼ横ばい", f"直近{span(rate[1])}で 2% 未満の変化"
+        d.text((150, Y0 - 1), big, fill=ACC, font=a.f16b)
+        a.fit(d, (150, Y0 + 20), sub, LCD_W - 156, a.f10, SUB)
+        x0, x1, y0, y1 = 30, LCD_W - 8, Y0 + 40, Y1 - 15
+        lo, hi = (min(p[1] for p in pts), max(p[1] for p in pts)) if pts else (0, 100)
+        lo, hi = max(0, lo // 10 * 10), min(100, -(-hi // 10) * 10)
+        while hi - lo < 20:                                    # 1% の揺れを大きく見せない
+            lo, hi = (lo - 10, hi) if lo >= 10 else (lo, hi + 10)
+        fx = (lambda t: x1 - (now - t) / (hrs * 3600) * (x1 - x0))
+        fy = (lambda q: y1 - (q - lo) / (hi - lo) * (y1 - y0))
+        d.rectangle((x0, y0, x1, y1), fill=(12, 14, 20), outline=(34, 40, 52))
+        for q in (lo, (lo + hi) // 2, hi):
+            d.line((x0, fy(q), x1, fy(q)), fill=(34, 40, 52))
+            t = f"{q}%"
+            d.text((x0 - 4 - a.f10.getlength(t), min(fy(q) - 7, y1 - 11)), t, fill=FAINT, font=a.f10)
+        for k in range(4):
+            h = hrs * (3 - k) / 3
+            x, t = x0 + (x1 - x0) * k / 3, "いま" if k == 3 else f"{h:.0f}時間前"
+            d.line((x, y0, x, y1), fill=(34, 40, 52))
+            w = a.f10.getlength(t)
+            d.text((min(max(x - w / 2, x0), LCD_W - 4 - w), y1 + 1), t, fill=FAINT, font=a.f10)
+        for p, q in zip(pts, pts[1:]):
+            if q[0] - p[0] < 600:                              # アプリを閉じていた間は線を引かない
+                d.line((fx(p[0]), fy(p[1]), fx(q[0]), fy(q[1])), fill=CYAN if q[2] else ACC, width=2)
+        for p in pts[-1:]:
+            d.ellipse((fx(p[0]) - 2, fy(p[1]) - 2, fx(p[0]) + 2, fy(p[1]) + 2), fill=FG)
+        if len(pts) < 2:
+            d.text((x0 + 60, (y0 + y1) / 2 - 8), "開いている間、1分ごとに記録", fill=SUB, font=a.f10)
+        elif any(p[2] for p in pts):
+            d.text((x0 + 4, y0 + 1), "水色: 給電中 (目安)", fill=CYAN, font=a.f10)
 
 
 class InboxView(View):
@@ -262,7 +335,7 @@ class SendView(View):
                 else:
                     a.last_ch = self.ch
                     self.inp.set("")
-                    a.say("T-Echo に渡しました")
+                    a.say(f"{self.dev.who} に渡しました")
                     a.open("inbox")
             return None
         if kind == "CHAR":
@@ -403,16 +476,16 @@ class CheckView(View):
         elif val in ("a", "A"):
             if L.all_ok(self.dev.rules()):
                 self.app.say("もう条件に合っています")
-            elif self.app.ask("T-Echo の設定を書き換えますか?", "LiteFast・スロット13・4dBm にします",
+            elif self.app.ask(f"{self.dev.who} の設定を書き換えますか?", f"LiteFast・スロット13 にします。出力は条件外なら {L.SAFE_DBM}dBm",
                               "LongFast の相手とは話せなくなります"):
-                self.app.say(self.mgr.fix_lora() or "書き込みました。T-Echo が再起動します", 4)
+                self.app.say(self.mgr.fix_lora() or "書き込みました。機器が再起動します", 4)
         return super().key(kind, val)
 
     def draw(self, img, d):
         a, v = self.app, self.dev
         rules = v.rules()
         if rules is None:
-            d.text((14, Y0 + 40), "T-Echo の設定を読むと出ます", fill=SUB, font=a.f12)
+            d.text((14, Y0 + 40), "機器の設定を読むと出ます", fill=SUB, font=a.f12)
             return
         for i, (k, ok, now, need) in enumerate(rules):
             y = Y0 + 2 + i * 18
@@ -432,8 +505,8 @@ class CheckView(View):
         d.text((12, y + 3), "送信", fill=FG, font=a.f12)
         bad = v.leaking()
         d.text((44, y + 3), "オン" if on else "オフ", fill=BAD if bad else (ACC if on else SUB), font=a.f12)
-        a.fit(d, (78, y + 4), "条件外なのに T-Echo が自分で電波を出します" if bad else
-              ("文を送れます" if on else "受信だけ。T-Echo は電波を出しません"), 230, a.f10, WARN if bad else SUB)
+        a.fit(d, (78, y + 4), f"条件外なのに {v.who} が自分で電波を出します" if bad else
+              ("文を送れます" if on else f"受信だけ。{v.who} は電波を出しません"), 230, a.f10, WARN if bad else SUB)
 
 
 class LinkView(View):
@@ -441,21 +514,23 @@ class LinkView(View):
 
     def __init__(self, app):
         super().__init__(app)
-        self.sel, self.ble, self.busy = 0, [], False
+        self.sel, self.busy = 0, False
+        self.ble = [(x, n, None) for x, n in app.known]          # 前につないだ物は探さなくても選べる
         self.usb = self.mgr.ports()
 
     def items(self):
-        return ([("auto", None, "自動 (USB)", "挿してある T-Echo につなぐ")] +
+        return ([("auto", None, "自動 (USB)", "挿してある機器につなぐ")] +
                 [("usb", p, os.path.basename(p), n) for p, n in self.usb] +
-                [("ble", x, n, f"{x}  {r}dBm" if r else x) for x, n, r in self.ble])
+                [("ble", x, n, f"{x}  {r}dBm" if r else "前につないだ機器 (BLE)") for x, n, r in self.ble])
 
     def status(self):
         return "BLE を探しています" if self.busy else (self.dev.link_name or self.dev.link)
 
     def scan(self):
         try:
-            self.ble = self.app.scan()
-            self.app.say(f"BLE で {len(self.ble)}台 見つかりました" if self.ble else "BLE で見つかりません (スマホが接続中?)", 4)
+            found = self.app.scan()
+            self.ble = found + [(x, n, None) for x, n in self.app.known if x not in [f[0] for f in found]]
+            self.app.say(f"BLE で {len(found)}台 見つかりました" if found else "BLE で見つかりません (スマホが接続中?)", 4)
         except ImportError:
             self.app.say("bleak がありません (sh install.sh)", 4)
         except Exception as e:
@@ -472,7 +547,7 @@ class LinkView(View):
         elif val == "ENTER":
             k, addr, name, _ = it[min(self.sel, len(it) - 1)]
             self.mgr.retarget(k, addr)
-            self.app.save_link(k, addr)
+            self.app.save_link(k, addr, name)
             self.app.say(f"{name} につなぎます")
         return super().key(kind, val)
 
@@ -544,7 +619,7 @@ class GpsView(View):
         elif g and g["live"]:
             t = "  ".join(x for x in (f"衛星{g['sats']}" if g["sats"] else "", f"PDOP{g['pdop']:.1f}" if g["pdop"] else "", ago(now - g["at"])) if x)
         else:
-            t = {"wait": "空の見える所で数分", "ok": ""}.get(st, "T-Echo の設定で変えられます" if v.gps_mode == 0 and v.ready else "")
+            t = {"wait": "空の見える所で数分", "ok": ""}.get(st, "機器の設定で変えられます" if v.gps_mode == 0 and v.ready else "")
         a.fit(d, (12, Y0 + 21), t, 140, a.f10, SUB)
         d.rounded_rectangle((162, Y0, LCD_W - 5, Y0 + 38), 6, fill=(16, 19, 27), outline=(34, 40, 52))
         live = st == "ok"
@@ -603,6 +678,12 @@ class App:
         self.sel, self.view, self.toast = 0, None, ("", 0)
         self.draft, self.last_ch = he_kana.Input(), 0
         self.test, self.test_no = None, 0
+        ln = {} if sim else load_json(CFG + "/link.json", {})
+        self.known = [(x[0], x[1]) for x in ln.get("known", []) if isinstance(x, list) and len(x) == 2]
+        if ln.get("kind") == "ble" and ln.get("addr") and ln["addr"] not in [x[0] for x in self.known]:
+            self.known.append((ln["addr"], ln["addr"]))
+        self.sound = he_sound.Sound(load_json(CFG + "/sound.json", {}).get("level", 2)) if not sim else he_sound.Sound(2, ["true"])
+        self.arrived, self.was_ok, self.gone_at, self.alarmed, self.lowed = dev.arrived, False, 0.0, False, False
         self.clip, self.scan = clip_latest, L.ble_scan
         self.phrases = [p for p in load_json(CFG + "/phrases.json", PHRASES) if isinstance(p, str) and p] or PHRASES
 
@@ -643,7 +724,7 @@ class App:
             if st == "dead":
                 d.line((x - 4, y - 4, x + 4, y + 4), fill=c, width=2)
 
-    def battery(self, d, x, y, wide=False):
+    def battery(self, d, x, y, wide=False, trend=True):
         v = self.dev
         lv, live = v.level, v.state()[0] in ("ok", "wait")
         usb = lv is not None and lv > 100
@@ -660,20 +741,17 @@ class App:
         d.rectangle((x + 31, y + 9, x + 32, y + 14), fill=c)
         if lv:
             d.rectangle((x + 3, y + 7, x + 3 + int(24 * (est if usb and est is not None else min(lv, 100)) / 100), y + 16), fill=c)
-        d.text((x + 38, y - 1 if not usb else y + 2), t, fill=c, font=self.f16b if usb else self.f22b)
+        d.text((x + 38, y - 3 if not usb else y + 2), t, fill=c, font=self.f16b if usb else self.f22b)
         sub = f"{v.volt:.2f}V" if v.volt else ""
         if usb:
             sub += "  給電中" if est is not None else "  残量は充電後に"
-        elif live and len(v.batt) > 1:
+        elif live and trend:
             sub += self.trend()
-        d.text((x, y + 21), sub, fill=SUB if live else NA, font=self.f10)
+        d.text((x, y + 23), sub, fill=SUB if live else NA, font=self.f10)
 
     def trend(self):
-        pts = [(t, lv) for t, lv, _ in self.dev.batt if lv is not None and lv <= 100]
-        if len(pts) < 2 or pts[-1][0] - pts[0][0] < 1800 or pts[0][1] - pts[-1][1] < 2:
-            return ""
-        h = pts[-1][1] / ((pts[0][1] - pts[-1][1]) / ((pts[-1][0] - pts[0][0]) / 3600))
-        return f"  残り約{h:.0f}時間" if h < 48 else f"  残り約{h / 24:.0f}日"
+        h = self.dev.batt.left(time.time())
+        return "" if h is None else f"  残り約{h:.0f}時間" if h < 48 else f"  残り約{h / 24:.0f}日"
 
     # ---- ホーム
     def hex_base(self):
@@ -763,7 +841,7 @@ class App:
         v = self.view
         d.rectangle((0, 0, LCD_W, TOP_H - 1), fill=(0, 0, 0))
         key = next((m for m in MODS if v is not None and VIEWS[m[0]] is type(v)), None)
-        title = f"ECHO › {key[1]}" if key else "HEXA ECHO"
+        title = f"ECHO › {key[1]}" if key else f"ECHO › {v.title}" if v is not None else "HEXA ECHO"
         d.text((5, 1), title, fill=ACC, font=self.f11b)
         right = LCD_W - 5
         if v is not None:                                     # どの画面でも、生きているかと電池は右上に出す
@@ -782,7 +860,7 @@ class App:
         x = 5 + self.f11b.getlength(title) + 8
         self.fit(d, (max(x, right - self.f10.getlength(t)), 3), t, right - x, self.f10, SUB)
         d.rectangle((0, LCD_H - BOT_H, LCD_W, LCD_H), fill=(0, 0, 0))
-        self.fit(d, (4, LCD_H - BOT_H + 2), v.help if v is not None else "FXZC:選ぶ  1-7:直接  ENTER:開く  ESC:終了", LCD_W - 8, self.f10,
+        self.fit(d, (4, LCD_H - BOT_H + 2), v.help if v is not None else f"FXZC:選ぶ 1-7:直接 M:音 {self.sound.word} ESC:終了", LCD_W - 8, self.f10,
                  (210, 210, 210))
         msg, until = self.toast
         if msg and time.time() < until:
@@ -810,13 +888,14 @@ class App:
     def toggle_tx(self):
         v = self.dev
         if not v.ready or not v.lora:
-            return self.say("T-Echo の設定を読めていません")
+            return self.say(f"{v.who} の設定を読めていません")
         on = not v.lora.tx_enabled
         if on and not L.all_ok(v.rules()):
             return self.say("条件に合うまでオンにできません", 4)
-        if self.ask(f"T-Echo の送信を{'オン' if on else 'オフ'}にしますか?",
-                    "位置や電池の知らせも電波に出ます" if on else "受信はそのまま続きます"):
-            self.say(self.mgr.set_tx(on) or "書き込みました。T-Echo が再起動することがあります", 4)
+        if self.ask(f"{v.who} の送信を{'オン' if on else 'オフ'}にしますか?",
+                    "位置や電池の知らせも電波に出ます" if on else "受信はそのまま続きます",
+                    *(["認証に合うアンテナ (付属品など) を付けていますか"] if on and v.hw != 7 else [])):
+            self.say(self.mgr.set_tx(on) or "書き込みました。機器が再起動することがあります", 4)
         return None
 
     # ---- テスト送信: 番号つきの文を間をあけて送る。相手の画面で RSSI を見比べるため
@@ -874,6 +953,8 @@ class App:
             self.say(f"保存できません: {e.strerror}", 4)
 
     def power_off(self):
+        if self.dev.hw not in (None, 7):
+            return self.say(self.mgr.power_off(), 5)
         if self.dev.state()[0] != "ok":
             return self.say("T-Echo とつながっていません")
         if self.ask("T-Echo の電源を切りますか?", "受信も止まります", "入れる時は T-Echo の横のボタンを1回押します"):
@@ -881,9 +962,48 @@ class App:
             self.say(self.mgr.power_off() or "電源を切っています…", 6)
         return None
 
-    def save_link(self, kind, addr):
+    def save_link(self, kind, addr, name=""):
+        if kind == "ble":
+            self.known = ([(addr, name or addr)] + [x for x in self.known if x[0] != addr])[:4]
+        self.was_ok = self.alarmed = False                       # 自分でつなぎ替えた時は、切断の音を鳴らさない
         if not self.sim:
-            save_json(CFG + "/link.json", {"kind": kind, "addr": addr})
+            save_json(CFG + "/link.json", {"kind": kind, "addr": addr, "known": self.known})
+
+    # ---- 音
+    def change_sound(self):
+        k = self.sound
+        k.level = (k.level + 1) % len(he_sound.LEVELS)
+        k.play("msg")
+        self.say(f"お知らせの音: {k.word}" + ("" if k.cmd or not k.level else " (鳴らす道具がありません)"))
+        if not self.sim:
+            save_json(CFG + "/sound.json", {"level": k.level})
+
+    def ring(self, now=None):
+        """画面を見ていなくても分かるように: 文が届いた / 応答なし・切断 / 戻った / 電池が少ない"""
+        now, v = now or time.time(), self.dev
+        st = v.state(now)[0]
+        if v.powered_off:                                        # 自分で切った
+            self.was_ok = self.alarmed = False
+            self.gone_at = 0.0
+        elif st == "ok":
+            if self.alarmed:
+                self.sound.play("back")
+            self.was_ok, self.alarmed, self.gone_at = True, False, 0.0
+        elif self.was_ok and not self.alarmed:
+            if st != "dead":
+                self.gone_at = self.gone_at or now               # 一瞬の切断はつなぎ直すので、少し待つ
+            if st == "dead" or (st in ("off", "load") and now - self.gone_at > GONE_SEC):
+                self.alarmed = True
+                self.sound.play("dead")
+                if st != "dead":
+                    self.say(f"{v.who} との接続が切れています", 6)
+        if v.arrived != self.arrived:
+            self.arrived = v.arrived
+            self.sound.play("msg")
+        low = v.alarm == "low"
+        if low and not self.lowed:
+            self.sound.play("low")
+        self.lowed = low
 
     def open(self, name, **kw):
         self.sel = next(i for i, m in enumerate(MODS) if m[0] == name)
@@ -896,11 +1016,13 @@ class App:
                 self.view = None
             return None
         if val == "ESC":
-            return "quit" if self.ask("HEXA ECHO を終了しますか?", "T-Echo はそのまま動き続けます") else None
+            return "quit" if self.ask("HEXA ECHO を終了しますか?", "機器はそのまま動き続けます") else None
         if val == "ENTER":
             self.open(MODS[self.sel][0])
         elif kind == "ACT":
             self.move(val)
+        elif val in ("m", "M"):
+            self.change_sound()
         elif val in "1234567":
             self.open(MODS[int(val) - 1][0])
         return None
@@ -912,16 +1034,17 @@ class App:
             now = time.time()
             st = self.dev.state()[0]
             if prev == "ok" and st == "dead":
-                self.say("T-Echo から応答がありません", 6)
+                self.say(f"{self.dev.who} から応答がありません", 6)
                 self.dev.log("bad", "応答がなくなりました")
             elif prev == "dead" and st == "ok":
-                self.say("T-Echo が戻りました")
+                self.say(f"{self.dev.who} が戻りました")
             if self.dev.powered_off and not off:
                 self.say("T-Echo の電源が切れました", 6)
             off = self.dev.powered_off
             if st in ("ok", "dead"):
                 prev = st
             self.tick()
+            self.ring(now)
             fast = 0.25 if st == "ok" and (self.view is None or isinstance(self.view, StatusView)) else 0.5
             if (self.dev.rev != rev and now - last > 0.12) or now - last > fast:
                 rev, last = self.dev.rev, now
@@ -964,6 +1087,7 @@ def main():
               (ln["kind"], ln.get("addr")) if ln.get("kind") in ("auto", "usb", "ble") else ("auto", None))
     dev = L.Device(DATA + "/messages.json")
     dev.track, dev.spots = G.Track(DATA + "/track"), G.Spots(CFG + "/spots.json")
+    dev.batt.folder = DATA + "/batt"
     dev.track.on = bool(load_json(CFG + "/gps.json", {}).get("track"))
     mgr = L.Manager(dev, target)
     keys = Keys(find_keyboard(), debug=a.debug_keys)

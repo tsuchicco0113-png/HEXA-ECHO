@@ -44,6 +44,7 @@ class Track:
 
     def __init__(self, folder=None):
         self.folder, self.on, self.count, self.err, self.bases = folder, False, 0, "", {}
+        self.by = ""                                          # 受けた機器。T-Echo 以外の時だけファイル名に付ける
 
     def _open(self, tag, cols):
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
@@ -73,7 +74,7 @@ class Track:
         """電波を受けた。me = 自分の (緯度, 経度)、spot = 相手の場所 (分からなければ None)"""
         margin = f"{snr - (-7.5 - 2.5 * (sf - 7)):.2f}" if sf and snr is not None else ""
         dist = f"{distance(me, spot):.1f}" if spot else ""
-        self._write(f"{num:08x}", COLS, [int(now * 1000), f"!{num:08x}", name, port, "", "" if hops is None else hops,
+        self._write(f"{num:08x}{self.by}", COLS, [int(now * 1000), f"!{num:08x}", name, port, "", "" if hops is None else hops,
                                          1 if hops == 0 else 0, "", f"{me[0]:.7f}", f"{me[1]:.7f}", "位置", 32, rssi,
                                          "" if snr is None else f"{snr:.2f}", sf or "", margin, dist, int(age)], spot)
 

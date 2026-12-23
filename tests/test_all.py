@@ -76,7 +76,7 @@ t("送信時間", abs(P.airtime_ms(51, 125, 9, 5, 8) - 328.7) < 1.0, P.airtime_m
 fine = P.Lora(F.lora())
 t("判定: 合う", L.all_ok(L.check(7, "2.8.4.x", fine)))
 for name, hw, fw, lo in (("LongFast", 7, "2.8.4", F.lora(preset=0)), ("13dBm", 7, "2.8.4", F.lora(dbm=13)), ("出力未指定", 7, "2.8.4", F.lora(dbm=0)),
-                         ("スロット自動", 7, "2.8.4", F.lora(slot=0)), ("古い版", 7, "2.8.2", F.lora()), ("別の機種", 111, "2.8.4", F.lora()),
+                         ("スロット自動", 7, "2.8.4", F.lora(slot=0)), ("古い版", 7, "2.8.2", F.lora()), ("別の機種", 112, "2.8.4", F.lora()),
                          ("周波数ずらし", 7, "2.8.4", F.lora(extra=P.enc(6, 0.1, "f"))), ("周波数直接指定が違う", 7, "2.8.4", F.lora(extra=P.enc(14, 922.0, "f")))):
     t(f"判定: {name} は不可", not L.all_ok(L.check(hw, fw, P.Lora(lo))))
 t("判定: 古い版でも923.0を直接指定なら可", L.all_ok(L.check(7, "2.8.2", P.Lora(F.lora(slot=0, extra=P.enc(14, 923.0, "f"))))))
@@ -329,6 +329,70 @@ for _ in range(7):
     press("TAB"); seen.add(app.sel)
 press("RIGHT", "RIGHT", "RIGHT", "RIGHT"); a_ = app.sel; press("DOWN"); b_ = app.sel; press("UP")
 t("ホームの7つを行き来", len(seen) == 7 and a_ == 0 and b_ == 4 and app.sel == 0, (seen, a_, b_, app.sel))
+
+# ---- 機種ごとの条件
+lr = lambda p: P.Lora(F.lora(dbm=p))
+lim = {hw: max(p for p in range(1, 21) if L.all_ok(L.check(hw, "2.8.4.x", lr(p)))) for hw in L.RULES}
+t("出力の上限は機種ごと", lim == {7: 4, 95: 10, 111: 6}, lim)
+t("出力の未指定はどれも不可", not any(L.all_ok(L.check(hw, "2.8.4.x", lr(0))) for hw in L.RULES))
+
+# ---- 電池の推移
+import he_batt as B  # noqa: E402
+bh, T0 = B.History(tmp + "/batt"), time.time() - 5 * 3600
+bh.use(0x55, time.time())
+for i in range(120):
+    bh.add(T0 + i * 60, 101, 4.1)
+for i in range(180):
+    bh.add(T0 + 7200 + i * 60, int(90 - i / 15), 3.95)      # 1時間に4%
+tn = T0 + 7200 + 179 * 60
+t("減り方と残り", abs(bh.rate(tn)[0] + 4) < 0.15 and 18 < bh.left(tn) < 21, (bh.rate(tn), bh.left(tn)))
+b2 = B.History(tmp + "/batt"); b2.use(0x55, time.time())
+t("推移は保存される", len(b2.pts) == 300 and abs(b2.left(tn) - bh.left(tn)) < 0.1, len(b2.pts))
+t("古い値では見積もらない", bh.left(tn + 1200) is None)
+b2.use(0x66, time.time()); t("機器ごとに別", len(b2.pts) == 0)
+b3 = B.History(); b3.num = 1
+for i in range(60):
+    b3.add(T0 + i * 60, 50 + i // 10, 3.8)
+t("ソーラーで増えている", b3.rate(T0 + 3540)[0] > 4 and b3.left(T0 + 3540) is None)
+
+# ---- 音
+import he_sound as SN  # noqa: E402
+k = SN.Sound(2, ["false"])
+t("音を出しても止まらない", k.play("msg") and until(k.failed) and SN.Sound(0, ["true"]).play("msg") is False and SN.Sound(2, ["/no/such"]).play("low") is False)
+import wave  # noqa: E402
+w_ = wave.open(k._file("dead")); t("WAV", w_.getframerate() == 22050 and 0.8 < w_.getnframes() / 22050 < 1.1)
+app.sound.played, app.view = [], None
+app.ring(); app.sound.played.clear()
+cur[0].pkt(F.P1, 1, "音".encode(), pid=4242); until(lambda: dev.arrived != app.arrived); app.ring(); app.ring()
+t("文が届いたら1回鳴る", app.sound.played == ["msg"], app.sound.played)
+n0 = len(dev.messages); cur[0].pkt(F.P1, 1, "音".encode(), pid=4242); time.sleep(0.2); app.ring()
+t("同じ文は2度入れない", len(dev.messages) == n0 and app.sound.played == ["msg"])
+app.sound.played.clear(); cur[0].mute = True; seen_ = dev.last_seen; dev.last_seen -= 70; app.ring(); app.ring()
+t("応答なしは1回だけ鳴る", app.sound.played == ["dead"], app.sound.played)
+cur[0].mute = False; until(lambda: dev.state()[0] == "ok"); app.ring()
+t("戻ったら鳴る", app.sound.played == ["dead", "back"], app.sound.played)
+press("m"); t("音の切り替え", app.sound.word == "大"); press("m"); t("音オフ", app.sound.word == "オフ" and "オフ" in app.toast[0]); press("m", "m")
+
+# ---- P1 につなぎ替える
+app.sound.played.clear()
+old, cur[0] = cur[0], None
+old.unplug(); until(lambda: dev.state()[0] == "off"); app.ring(); a0 = list(app.sound.played)
+app.ring(time.time() + 25)
+t("切断は少し待ってから鳴る", a0 == [] and app.sound.played == ["dead"], (a0, app.sound.played))
+cur[0] = F.FakeTEcho(lora_raw=F.lora(dbm=13), hw=95, me=F.P1, level=64); cur[0].start()
+t("P1 と分かる", until(lambda: dev.ready and dev.who == "P1" and dev.level == 64, 8), (dev.who, dev.hw))
+t("P1: 13dBm は不可", [r[0] for r in dev.rules() if not r[1]] == ["出力"] and dev.tx_block() == "条件外: 出力", dev.rules())
+t("P1: 前の機器の電池を混ぜない", dev.batt.num == F.P1 and all(p[1] == 64 for p in dev.batt.pts))
+app.toast = ("", 0); press("5"); snap("p1_check")
+Keys.q = [("ACT", "ENTER")]; press("a")
+t("P1: 出力だけ安全な値に", until(lambda: L.all_ok(dev.rules()), 8) and dev.lora.tx_power == 4, dev.rules())
+got = len(cur[0].got); press("ESC", "1", "p"); time.sleep(0.2)
+t("P1 の電源は切らない", cur[0].alive and len(cur[0].got) == got and "切れません" in app.toast[0], app.toast)
+app.toast = ("", 0); dev.batt.pts.extend((time.time() - 5 * 3600 + i * 60, 101 if i < 100 else int(82 - (i - 100) / 11), 4.0) for i in range(299))
+dev.batt.pts = type(dev.batt.pts)(sorted(dev.batt.pts), maxlen=dev.batt.pts.maxlen)
+press("b"); t("電池の画面", type(app.view) is H.BattView); snap("batt"); press("ESC"); t("STATUS に戻る", type(app.view) is H.StatusView); press("ESC")
+app.save_link("ble", "AA:BB", "GMCP_b798"); app.save_link("ble", "CC:DD", "GTE_bc17"); app.save_link("ble", "AA:BB", "GMCP_b798")
+press("6"); t("前につないだ機器が並ぶ", [x[2] for x in app.view.items() if x[0] == "ble"] == ["GMCP_b798", "GTE_bc17"]); snap("link_known"); press("ESC"); snap("home_p1")
 
 # 描くのにかかる時間
 t0 = time.time()

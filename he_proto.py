@@ -16,7 +16,7 @@ PRESETS = {  # 番号: (名前, 帯域幅kHz, SF, CR)
     12: ("NarrowFast", 62.5, 7, 6), 13: ("NarrowSlow", 62.5, 8, 6), 14: ("TinyFast", 15.6, 7, 5),
     15: ("TinySlow", 15.6, 8, 6), 16: ("MediumTurbo", 500, 9, 5)}
 LITE_FAST = 10
-HW = {7: "T-Echo", 33: "T-Echo Plus", 109: "T-Echo Lite", 136: "T-Echo Card", 95: "SenseCAP Solar",
+HW = {7: "T-Echo", 33: "T-Echo Plus", 109: "T-Echo Lite", 136: "T-Echo Card", 95: "P1", 88: "XIAO nRF52",
       111: "Unit C6L", 112: "Cardputer-Adv", 80: "CoreS3"}
 ROUTING_ERR = {1: "経路なし", 2: "拒否された", 3: "時間切れ", 4: "無線が使えない", 5: "中継を確認できず", 6: "チャンネル違い",
                7: "長すぎる", 8: "返事なし", 9: "送信時間の上限", 32: "不正な要求", 33: "許可なし", 38: "送りすぎ"}
