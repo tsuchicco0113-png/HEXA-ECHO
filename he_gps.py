@@ -87,6 +87,31 @@ class Track:
                      len(tr["fwd"]), show(sf), len(tr["back"]), show(sb), tr.get("ms") or "",
                      f"{me[0]:.7f}" if me else "", f"{me[1]:.7f}" if me else "", f"{tr['dist']:.1f}" if tr.get("dist") is not None else ""])
 
+    def marks(self, limit=300):
+        """前に記録した経路の結果から、地図の印 [(時刻, 相手, 場所, 一番弱い SNR か None, 届いたか)] を古い順に"""
+        out = []
+        try:
+            names = sorted(f for f in os.listdir(self.folder or "") if f.endswith("_trace.csv"))
+        except OSError:
+            return out
+        for f in reversed(names):
+            rows = []
+            try:
+                for r in csv.DictReader(open(os.path.join(self.folder, f), encoding="utf-8")):
+                    try:
+                        if r["lat"] and r["lon"]:
+                            snr = [float(x) for k in ("snr_to", "snr_back") for x in r[k].split("/") if x and x != "?"]
+                            rows.append((int(r["ts"]) / 1000, int(r["node"][1:], 16), (float(r["lat"]), float(r["lon"])),
+                                         min(snr, default=None), r["ok"] == "1"))
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        continue
+            except (OSError, UnicodeError, csv.Error):
+                continue
+            out = rows + out
+            if len(out) >= limit:
+                break
+        return out[-limit:]
+
     def tx(self, now, text, me, age):
         """テスト送信をした場所。相手側の画面の RSSI と番号で突き合わせる"""
         self._write("tx", ["ts", "time", "text", "lat", "lon", "pos_age"],

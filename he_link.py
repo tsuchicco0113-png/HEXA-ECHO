@@ -119,6 +119,7 @@ class Device:
         self.last_rf = 0.0
         self.reboots = 0
         self.last_send = self.last_trace = 0.0
+        self.marks = collections.deque(maxlen=300)       # 経路を調べた場所の印。形は he_gps.Track.marks と同じ
         self.traces = collections.deque(maxlen=60)       # 経路を調べた結果。画面用で保存しない
         self.alarm = ""
         self.off_req = 0.0                                # 電源を切る指示を出した時刻
@@ -372,6 +373,8 @@ class Device:
     def _trace_end(self, tr, state, now):
         tr["state"], tr["ms"] = state, int((now - tr["t"]) * 1000)
         self.track.trace(now, tr["to"], self.name(tr["to"]), tr)
+        if tr["me"]:
+            self.marks.append((tr["t"], tr["to"], tr["me"], min((x for x in tr["sf"] + tr["sb"] if x is not None), default=None), state == "ok"))
 
     def trace_tick(self, now=None):
         """返事が来ないまま時間切れになった物を閉じる"""

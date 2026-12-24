@@ -23,7 +23,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -92,6 +92,12 @@ def clip_latest():
 
 
 # ================================================================ 画面 (ホーム以外)
+def snr_color(dev, snr):
+    """受信の限界までの余裕で色を決める"""
+    left = dev.snr_left(snr)
+    return NA if left is None else BAD if left < 3 else YEL if left < 8 else ACC
+
+
 class View:
     typing = False
     help = "ESC:戻る"
@@ -697,8 +703,7 @@ class TraceView(View):
         return None
 
     def color(self, snr):
-        left = self.dev.snr_left(snr)
-        return NA if left is None else BAD if left < 3 else YEL if left < 8 else ACC
+        return snr_color(self.dev, snr)
 
     def lane(self, d, y, label, ids, snrs):
         """機器を横に並べ、間に SNR を書く。snrs は ids の間の数だけ (足りない分は不明)"""
@@ -965,6 +970,8 @@ class GpsView(View):
         cx, cy, R = self.CX, self.CY, self.R
         me = g["pos"] if g else None
         far = [G.distance(me, v.spot(k)[0]) for k, n in it if v.spot(k) and (v.spot(k)[2] or now - (n.get("heard") or 0) < 7200)] if me else []
+        mine = [m for m in v.marks if it and m[1] == it[self.index(it)][0]] if me else []      # 選んでいる相手を調べた場所
+        far += [G.distance(me, m[2]) for m in mine if now - m[0] < 86400]
         rings = RD.RINGS[RD.pick(max(far, default=0)) if self.zoom is None else self.zoom]
         img.paste(RD.background(R, live, BG), (cx - R - 3, cy - R - 3))
         for t, x, y in (("N", cx, cy - R + 4), ("S", cx, cy + R - 17), ("W", cx - R + 9, cy - 7), ("E", cx + R - 9, cy - 7)):
@@ -985,6 +992,16 @@ class GpsView(View):
                     (x, y), ok, _, _ = RD.spot_xy(me, (p[0] + (q[1][0] - p[0]) * j / n, p[1] + (q[1][1] - p[1]) * j / n) if n > 1 else p, rings, cx, cy, R)
                     if ok:
                         d.rectangle((x, y, x + 1, y + 1) if j == 0 else (x, y, x, y), fill=RD.fade(ACC if rs else BAD, 0.8 if j == 0 else 0.55))
+            # 経路を調べた場所: ひし形 = 届いた (色は余裕)、赤い × = 応答なし
+            for _, _, p, snr, ok in mine:
+                (x, y), inside, _, _ = RD.spot_xy(me, p, rings, cx, cy, R)
+                if inside:
+                    if ok:
+                        d.polygon((x, y - 5, x + 5, y, x, y + 5, x - 5, y), fill=snr_color(v, snr), outline=(8, 10, 14))
+                    else:
+                        for w, c in ((4, (8, 10, 14)), (2, BAD)):
+                            d.line((x - 3, y - 3, x + 3, y + 3), fill=c, width=w)
+                            d.line((x - 3, y + 3, x + 3, y - 3), fill=c, width=w)
             cur = self.index(it)
             for i, (num, n) in sorted(enumerate(it), key=lambda x: x[0] == cur):
                 sp = v.spot(num)
@@ -1636,6 +1653,7 @@ def main():
     dev = L.Device(DATA + "/messages.json")
     dev.track, dev.spots = G.Track(DATA + "/track"), G.Spots(CFG + "/spots.json")
     dev.batt.folder = DATA + "/batt"
+    dev.marks.extend(dev.track.marks())
     dev.track.on = bool(load_json(CFG + "/gps.json", {}).get("track"))
     mgr = L.Manager(dev, target)
     keys = Keys(find_keyboard(), debug=a.debug_keys)

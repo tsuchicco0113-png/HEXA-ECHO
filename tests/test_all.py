@@ -506,6 +506,20 @@ press("ESC"); t("元の画面に戻る", type(app.view) is H.NodesView); press("
 dev.lora = P.Lora(F.lora(tx=False)); dev.last_send = dev.last_trace = 0; t("送信オフでは調べない", mgr.trace(F.P1) is not None and len(dev.traces) == 3); dev.lora = P.Lora(F.lora())
 press("7", "r"); t("GPS からも開く", type(app.view) is H.TraceView); press("ESC", "ESC"); dev.track.on = False; dev.spots.d = {}; app.sort = 0
 
+# ---- 調べた場所の印
+mk = G.Track(tmp + "/track2").marks()
+t("記録から印を読み戻す", [(m[1], m[3], m[4]) for m in mk][:3] == [(F.P1, -7.5, True), (F.P1, -10.25, True), (F.P1, None, False)] and abs(mk[0][2][0] - HERE[0]) < 1e-6, mk)
+t("調べたら印が付く", [(m[1], m[3], m[4]) for m in dev.marks][:3] == [(m[1], m[3], m[4]) for m in mk][:3], list(dev.marks))
+open(tmp + "/track2/echo_2026-01-01_trace.csv", "w").write("ts,node\nこわれた,x\n")
+t("壊れた記録は飛ばす", len(G.Track(tmp + "/track2").marks()) == len(mk) and G.Track(None).marks() == [])
+dev.marks.clear(); now = time.time()
+for i, (la, lo, q, ok) in enumerate(((35.6814, 139.7682, 6.0, True), (35.6822, 139.7690, 1.0, True), (35.6800, 139.7682, -6.5, True), (35.6790, 139.7672, -11.0, True), (35.6782, 139.7655, None, False), (35.6795, 139.7650, None, False))):
+    dev.marks.append((now - 900 + i * 60, F.P1, (la, lo), q, ok))
+dev.marks.append((now, F.C6L, (35.6812, 139.7600), 9.0, True))
+dev.spots.d = {F.P1: (35.6838, 139.7705)}; cur[0].position(*HERE, 40, sats=8, kmh=0); until(lambda: dev.here())
+press("7"); app.view.pick, app.toast = F.P1, ("", 0); snap("radar_marks")
+press("ESC"); dev.marks.clear(); dev.spots.d = {}
+
 # 二重起動
 import subprocess  # noqa: E402
 os.makedirs(tmp + "/dup")
