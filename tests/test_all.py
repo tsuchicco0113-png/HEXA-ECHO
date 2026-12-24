@@ -15,7 +15,7 @@ import hexaecho as H  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else None
 n_ok = n_ng = 0
-signal.alarm(300)                                   # 止まったら終わらせる
+signal.alarm(400)                                   # 止まったら終わらせる
 
 
 def t(name, cond, info=""):
@@ -519,6 +519,63 @@ dev.marks.append((now, F.C6L, (35.6812, 139.7600), 9.0, True))
 dev.spots.d = {F.P1: (35.6838, 139.7705)}; cur[0].position(*HERE, 40, sats=8, kmh=0); until(lambda: dev.here())
 press("7"); app.view.pick, app.toast = F.P1, ("", 0); snap("radar_marks")
 press("ESC"); dev.marks.clear(); dev.spots.d = {}
+
+# ---- 1時間の予算
+dev.sent.clear(); dev.air_util, dev.metrics_at, dev.uptime = 2.5, time.time(), 90000
+t("予算: 機器の値", abs(dev.budget() - 90) < 0.01 and not dev.over() and dev.over(part=0.2))
+dev.sent.append((time.time() + 0.01, 5000)); dev.sent.append((time.time() - 100, 9000)); time.sleep(0.02)
+t("予算: まだ報告に入っていない分だけ足す", abs(dev.budget() - 95) < 0.01, dev.budget()); dev.sent.clear()
+app.toast = ("", 0); press("5"); snap("budget"); press("ESC")
+dev.air_util = 8.6; press("5"); snap("budget_warn"); t("8割で知らせる", "86%" in app.view.status(), app.view.status()); press("ESC")
+dev.air_util = 9.999; dev.last_send = dev.last_trace = 0; got = len(cur[0].got)
+t("使い切ったら自動の物は出さない", "目安" in (mgr.send_text("テスト", 0, auto=True) or "") and "目安" in (mgr.trace(F.P1) or "") and len(cur[0].got) == got)
+t("手で書いた文は止めない", mgr.send_text("急ぎ", 0) is None and until(lambda: len(cur[0].got) == got + 1))
+press("3"); app.draft.set("a" * 40); snap("budget_send"); app.draft.set(""); press("ESC")
+t("値がなければ分からないと言う", (setattr(dev, "air_util", None), dev.budget())[1] is None and not dev.over()); dev.air_util = 0.4
+nw = time.time(); dev.utils.clear(); dev.utils.extend((nw - 3500 + i * 60, 6 + (i * 5) % 7 + (24 if 20 < i < 32 else 0), 0.2 + i * 0.02) for i in range(59)); dev.ch_util = 7.2
+press("1", "n", "TAB"); app.toast = ("", 0); t("混み具合", app.view.busy); snap("chutil"); press("ESC", "ESC")
+
+# ---- 経路の自動
+def step(sec=0.0):
+    app.sweep_tick(time.time() + sec); time.sleep(0.05)
+H.SWEEP_SEC, gap, L.TRACE_GAP = 0, L.TRACE_GAP, 0
+sg, L.SEND_GAP = L.SEND_GAP, 0
+dev.traces.clear(); dev.marks.clear(); cur[0].route = packed(2, [12]) + packed(4, [-30])
+cur[0].position(*HERE, 40, sats=8, kmh=4); until(lambda: dev.here() and dev.gps["pos"][0] == HERE[0])
+press("4"); app.view.pick = F.P1; press("ENTER"); Keys.q = [("ACT", "ESC")]; press("a"); t("自動: やめるなら始めない", app.sweep is None)
+Keys.q = [("ACT", "ENTER")]; press("a"); t("自動: 始める", app.sweep and app.sweep["max"] == 60)
+step(); until(lambda: dev.traces and dev.traces[-1]["state"] == "ok"); step(); step()
+t("自動: 動かなければ出さない", len(dev.traces) == 1 and app.sweep["n"] == 1, len(dev.traces))
+cur[0].position(35.6815, 139.7671, 40, sats=8, kmh=4); until(lambda: dev.gps["pos"][0] > 35.6813); step(); until(lambda: len(dev.traces) == 2 and dev.traces[-1]["state"] == "ok")
+t("自動: 動いたら出す・印が増える", app.sweep["n"] == 2 and len(dev.marks) == 2, len(dev.marks))
+cur[0].position(35.6815, 139.7671, 40, sats=0); until(lambda: dev.here() is None); step(); t("自動: 測位待ち", len(dev.traces) == 2 and "測位待ち" in app.sweep_word())
+cur[0].position(35.6818, 139.7671, 40, sats=8); until(lambda: dev.here())
+dev.air_util, dev.metrics_at = 8.5, time.time(); step(); t("自動: 8割で止まる", app.sweep is None and "8割" in app.toast[0], app.toast); dev.air_util = 0.4
+Keys.q = [("ACT", "ENTER")]; press("a"); press("a"); t("自動: もう一度で止まる", app.sweep is None)
+
+# ---- アンテナ比較
+dev.traces.clear(); app.toast = ("", 0); press("c"); t("比較を開く", type(app.view) is H.CompareView); snap("cmp_empty")
+for i, base in enumerate((-20, -6, -19)):
+    Keys.q = [("ACT", "ENTER")]; press("ENTER")
+    for j in range(5):
+        cur[0].route = None if (i, j) == (2, 1) else packed(2, [base + 20 + j % 3]) + packed(4, [base + j % 2]); n_ = len(dev.traces)
+        g0 = len(cur[0].got); step(); until(lambda: len(dev.traces) == n_ + 1 and len(cur[0].got) == g0 + 1)
+        if cur[0].route is None:
+            dev.trace_tick(time.time() + 61)
+        until(lambda: dev.traces[-1]["state"] != "wait")
+    step(); t(f"比較 {'ABC'[i]}: 5回で終わる", app.sweep is None and len(dev.traces) == (i + 1) * 5, len(dev.traces)); press("DOWN")
+sa, sb = app.view.stats("A"), app.view.stats("B")
+t("比較: 平均", sa["ok"] == 5 and abs(sa["to"][0] - 0.2) < 0.01 and abs(sb["back"][0] - sa["back"][0] - 3.5) < 0.01 and app.view.stats("C")["ok"] == 4, (sa, sb))
+t("比較: 差を言う", app.view.verdict()[0].startswith("B は A より 行き+3.5"), app.view.verdict())
+app.toast = ("", 0); snap("cmp")
+for x in dev.traces:
+    x["tag"] = "" if x["tag"] == "B" else x["tag"]
+t("比較: 小さい差は差と言わない", "ばらつき" in app.view.verdict()[0], app.view.verdict())
+late = [x for x in dev.traces if x["state"] == "ng"][0]; dev.track.on, dev.track.folder = True, tmp + "/track3"
+late["state"] = "wait"; dev._trace_end(late, "ng", time.time()); m0 = [m for m in dev.marks if m[0] == late["t"]]
+cur[0].pkt(F.P1, P.PORT_TRACE, packed(2, [8]) + packed(4, [4]), req=late["id"]); until(lambda: late["state"] == "ok")
+t("遅れて来た返事は置きかえる", [m[4] for m in m0] == [False] and [m[4] for m in dev.marks if m[0] == late["t"]] == [True] and [m[3:] for m in dev.track.marks()] == [(1.0, True)], dev.track.marks()); dev.track.on = False
+press("ESC", "ESC", "ESC"); L.TRACE_GAP, L.SEND_GAP, H.SWEEP_SEC = gap, sg, 60; dev.traces.clear(); dev.marks.clear()
 
 # 二重起動
 import subprocess  # noqa: E402

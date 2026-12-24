@@ -7,6 +7,7 @@ import json
 import math
 import os
 import signal
+import statistics
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ import he_radar as RD
 from cpzui import (BG, FG, LCD_H, LCD_W, SUB, FrameBuffer, Keys, find_font, find_keyboard, glow_hex, hexpts,
                    honeycomb_bg, nav, signal_launcher)
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 TOP_H, BOT_H = 18, 16
 Y0, Y1 = TOP_H + 2, LCD_H - BOT_H - 2
 ACC = (206, 240, 70)                 # HEXA ECHO の強調色 (CLIP=緑 POWER=青 MATRIX=琥珀 MIDI=ピンク PROBE=紫)
@@ -36,6 +37,7 @@ STATE_COL = {"ok": ACC, "wait": YEL, "dead": BAD, "off": NA, "load": CYAN}
 DATA = os.path.expanduser("~/.local/share/hexaecho")
 CFG = os.path.expanduser("~/.config/hexaecho")
 CLIP_URL = "http://127.0.0.1:8080/api/latest"
+SWEEP_MOVE, SWEEP_SEC, SWEEP_MAX, SWEEP_FIX = 20, 60, 60, 5      # 自動: 動く距離 m、最短の間隔、回数の上限、比較の回数
 GONE_SEC = 20                        # 切断がこれだけ続いたら音で知らせる
 TEST_N, TEST_GAP = 3, 20             # テスト送信: 何通を何秒おきに
 PHRASES = ["ただいま", "もうすぐ帰るね", "ごはんだよ", "おやすみ", "テストです", "了解"]
@@ -119,7 +121,7 @@ class View:
 
 
 class StatusView(View):
-    help = "O:送信 T:テスト B:電池 N:雑音 P:電源 R:読直し ENT:大"
+    help = "O:送信 T:テスト B:電池 N:電波 P:電源 R:読直し ENT:大"
 
     def status(self):
         if self.app.test:
@@ -199,13 +201,13 @@ class StatusView(View):
 
 
 class NoiseView(View):
-    title = "雑音"
-    help = "←→:表示の長さ  ESC:戻る"
+    title = "電波"
+    help = "TAB:雑音/混み具合  ←→:表示の長さ  ESC:戻る"
     SPANS = (0.5, 1, 3, 12, 24)
 
     def __init__(self, app):
         super().__init__(app)
-        self.i = 1
+        self.i, self.busy = 1, False
 
     def status(self):
         return self.dev.who
@@ -213,11 +215,56 @@ class NoiseView(View):
     def key(self, kind, val):
         if val in ("LEFT", "RIGHT"):
             self.i = max(0, min(len(self.SPANS) - 1, self.i + (1 if val == "RIGHT" else -1)))
+        elif val == "TAB":
+            self.busy = not self.busy
         elif val == "ESC":
             self.app.view = StatusView(self.app)
         return None
 
+    def draw_busy(self, d):
+        """チャンネルの混み具合 (直近1分に電波があった割合) と、自分が1時間に出した割合"""
+        a, v, now = self.app, self.dev, time.time()
+        sec = self.SPANS[self.i] * 3600
+        pts = [p for p in v.utils if now - p[0] < sec]
+        cu, au = v.ch_util, v.air_util
+        c = NA if cu is None else BAD if cu >= 40 else YEL if cu >= 25 else ACC
+        d.text((8, Y0 - 3), "—" if cu is None else f"{cu:.1f}%", fill=c, font=a.f22b)
+        d.text((96, Y0 - 1), "空いています" if c is ACC else "" if cu is None else "混んでいます" if c is YEL else "かなり混んでいます", fill=c, font=a.f10)
+        d.text((96, Y0 + 12), "" if au is None else f"自分の送信 {au:.2f}% (目安 {L.HOUR_SEC / 36:.0f}%)", fill=CYAN, font=a.f10)
+        if pts:
+            t = f"最大 {max(p[1] for p in pts):.0f}%"
+            d.text((LCD_W - 8 - a.f10.getlength(t), Y0 - 1), t, fill=SUB, font=a.f10)
+        x0, x1, y0, y1 = 36, LCD_W - 8, Y0 + 30, Y1 - 15
+        hi = next(h for h in (30, 50, 100) if h == 100 or h > max((p[1] for p in pts), default=0))
+        fx = (lambda t: x1 - (now - t) / sec * (x1 - x0))
+        fy = (lambda q: y1 - min(q, hi) / hi * (y1 - y0))
+        d.rectangle((x0, y0, x1, y1), fill=(12, 14, 20), outline=(34, 40, 52))
+        for q in (0, 25, 50, 100):
+            if q <= hi:
+                d.line((x0, fy(q), x1, fy(q)), fill=(96, 84, 30) if q == 25 else (34, 40, 52))
+                t = f"{q}%"
+                d.text((x0 - 4 - a.f10.getlength(t), min(fy(q) - 7, y1 - 11)), t, fill=YEL if q == 25 else FAINT, font=a.f10)
+        self.hours(d, x0, x1, y0, y1, sec)
+        for p, q in zip(pts, pts[1:]):
+            if q[0] - p[0] < 300:
+                d.line((fx(p[0]), fy(p[2]), fx(q[0]), fy(q[2])), fill=CYAN)
+                m = max(p[1], q[1])
+                d.line((fx(p[0]), fy(p[1]), fx(q[0]), fy(q[1])), fill=BAD if m >= 40 else YEL if m >= 25 else ACC, width=2)
+        if len(pts) < 2:
+            d.text((x0 + 60, (y0 + y1) / 2 - 8), "開いている間、1分ごとに記録", fill=SUB, font=a.f10)
+
+    def hours(self, d, x0, x1, y0, y1, sec):
+        """下の時刻の目盛り"""
+        a = self.app
+        for k in range(4):
+            h = sec * (3 - k) / 3
+            x, t = x0 + (x1 - x0) * k / 3, "いま" if k == 3 else f"{h / 60:.0f}分前" if h < 7200 else f"{h / 3600:.0f}時間前"
+            w = a.f10.getlength(t)
+            d.text((min(max(x - w / 2, x0), LCD_W - 4 - w), y1 + 1), t, fill=FAINT, font=a.f10)
+
     def draw(self, img, d):
+        if self.busy:
+            return self.draw_busy(d)
         a, v, now = self.app, self.dev, time.time()
         sec = self.SPANS[self.i] * 3600
         pts = [p for p in v.noises if now - p[0] < sec]
@@ -239,11 +286,7 @@ class NoiseView(View):
             d.line((x0, fy(q), x1, fy(q)), fill=c)
             t = str(q)
             d.text((x0 - 4 - a.f10.getlength(t), min(fy(q) - 7, y1 - 11)), t, fill=BAD if q == L.LBT_DBM else FAINT, font=a.f10)
-        for k in range(4):
-            h = sec * (3 - k) / 3
-            x, t = x0 + (x1 - x0) * k / 3, "いま" if k == 3 else f"{h / 60:.0f}分前" if h < 7200 else f"{h / 3600:.0f}時間前"
-            w = a.f10.getlength(t)
-            d.text((min(max(x - w / 2, x0), LCD_W - 4 - w), y1 + 1), t, fill=FAINT, font=a.f10)
+        self.hours(d, x0, x1, y0, y1, sec)
         for p, q in zip(pts, pts[1:]):
             if q[0] - p[0] < 180:
                 d.line((fx(p[0]), fy(p[1]), fx(q[0]), fy(q[1])), fill=col(max(p[1], q[1])), width=2)
@@ -493,7 +536,7 @@ class SendView(View):
                 else:
                     a.last_ch = self.ch
                     self.inp.set("")
-                    a.say(f"{self.dev.who} に渡しました")
+                    a.say(f"{self.dev.who} に渡しました" + ("  1時間の目安を超えています" if self.dev.over() else ""))
                     a.open("inbox")
             return None
         if kind == "CHAR":
@@ -584,6 +627,8 @@ class SendView(View):
             d.text((8, Y0 + 100), "電波を出します。ENTER:送る  他のキー:やめる", fill=ACC, font=a.f12)
         elif why:
             a.fit(d, (8, Y0 + 101), "送れません  " + why, LCD_W - 16, a.f10, WARN)
+        elif v.over(ms):
+            a.fit(d, (8, Y0 + 101), f"1時間の目安 {L.HOUR_SEC}秒を超えます。急ぎでなければ後で", LCD_W - 16, a.f10, WARN)
         elif (v.noise() or (0, "ok"))[1] == "bad":
             a.fit(d, (8, Y0 + 101), f"雑音 {v.noise()[0]}dBm。空くまで待たされるかもしれません", LCD_W - 16, a.f10, WARN)
         else:
@@ -670,7 +715,7 @@ class NodesView(View):
 class TraceView(View):
     """相手まで電波がどう通ったか。行きと帰りの SNR を並べる"""
     title = "経路"
-    help = "ENTER:調べる(電波を出す)  ↑↓:前の結果  ESC:戻る"
+    help = "ENTER:調べる A:歩いて自動 C:アンテナ比較 ↑↓:前 ESC:戻る"
 
     def __init__(self, app, num, back):
         super().__init__(app)
@@ -680,6 +725,8 @@ class TraceView(View):
         return [t for t in self.dev.traces if t["to"] == self.num][::-1]
 
     def status(self):
+        if self.app.sweep:
+            return self.app.sweep_word()
         ok = [t for t in self.items() if t["state"] != "wait"]
         return f"成功 {sum(t['state'] == 'ok' for t in ok)}/{len(ok)}" if ok else ""
 
@@ -689,6 +736,10 @@ class TraceView(View):
             a.view = self.back
         elif val in ("UP", "DOWN") and it:
             self.sel = max(0, min(len(it) - 1, self.sel + (1 if val == "DOWN" else -1)))
+        elif val in ("a", "A"):
+            a.toggle_sweep(self.num)
+        elif val in ("c", "C"):
+            a.view = CompareView(a, self.num, self)
         elif val == "ENTER":
             why = self.dev.tx_block()
             if why:
@@ -771,11 +822,104 @@ class TraceView(View):
                 d.text((LCD_W - 8 - a.f10.getlength(t), y), t, fill=SUB, font=a.f10)
 
 
+class CompareView(View):
+    """アンテナや置き方を変えて、同じ場所から同じ相手へ続けて調べ、行きと帰りの平均を並べる"""
+    title = "比較"
+    help = "↑↓:えらぶ ENTER:5回はかる D:消す ESC:戻る"
+    TAGS = "ABCD"
+
+    def __init__(self, app, num, back):
+        super().__init__(app)
+        self.num, self.back, self.sel = num, back, 0
+
+    def status(self):
+        return self.app.sweep_word() if self.app.sweep else self.dev.name(self.num)[:14]
+
+    def stats(self, tag):
+        """{n, ok, to:(平均, ばらつき), back:(…)}。測っていなければ None"""
+        ts = [t for t in self.dev.traces if t["to"] == self.num and t["tag"] == tag and t["state"] != "wait"]
+        if not ts:
+            return None
+        out = {"n": len(ts), "ok": sum(t["state"] == "ok" for t in ts)}
+        for k, key in (("to", "sf"), ("back", "sb")):
+            # 中継を通った回は、相手との間の強さではないので数えない
+            q = [t[key][0] for t in ts if t["state"] == "ok" and len(t[key]) == 1 and t[key][0] is not None]
+            out[k] = (statistics.mean(q), statistics.stdev(q) if len(q) > 1 else 0.0, len(q)) if q else None
+        return out
+
+    def verdict(self):
+        """(文, 色)。はじめに測った物を基準に、差がばらつきより大きいかを見る"""
+        got = [(t, self.stats(t)) for t in self.TAGS]
+        got = [(t, x) for t, x in got if x and x["to"] and x["back"] and min(x["to"][2], x["back"][2]) >= 3]
+        if len(got) < 2:
+            return "2つ以上を3回ずつ測ると、差を出します", SUB
+        (bt, b), rest = got[0], got[1:]
+        t, x = max(rest, key=lambda g: abs(g[1]["to"][0] - b["to"][0] + g[1]["back"][0] - b["back"][0]))
+        df, db = x["to"][0] - b["to"][0], x["back"][0] - b["back"][0]
+        mean, wob = (df + db) / 2, max(x["to"][1], x["back"][1], b["to"][1], b["back"][1], 1.0)
+        if abs(mean) < wob:
+            return f"{t} と {bt} の差は、ばらつきの範囲です ({mean:+.1f}dB)", SUB
+        return f"{t} は {bt} より 行き{df:+.1f} 帰り{db:+.1f}dB", ACC if mean > 0 else YEL
+
+    def key(self, kind, val):
+        a = self.app
+        if val == "ESC":
+            a.view = self.back
+        elif val in ("UP", "DOWN"):
+            self.sel = (self.sel + (1 if val == "DOWN" else -1)) % len(self.TAGS)
+        elif val == "ENTER":
+            a.toggle_sweep(self.num, self.TAGS[self.sel])
+        elif val in ("d", "D") and self.stats(self.TAGS[self.sel]):
+            if a.ask(f"{self.TAGS[self.sel]} の結果を消しますか?", "この画面の集計から外します"):
+                for t in self.dev.traces:
+                    if t["to"] == self.num and t["tag"] == self.TAGS[self.sel]:
+                        t["tag"] = ""
+        return None
+
+    def draw(self, img, d):
+        a = self.app
+        self.dev.trace_tick()
+        for x, t in ((40, "届いた"), (100, "行き (dB)"), (206, "帰り (dB)")):
+            d.text((x, Y0 - 1), t, fill=FAINT, font=a.f10)
+        for i, tag in enumerate(self.TAGS):
+            y, x = Y0 + 15 + i * 22, self.stats(tag)
+            if i == self.sel:
+                d.rectangle((2, y, LCD_W - 3, y + 20), fill=ACC_DIM)
+            d.text((12, y - 1), tag, fill=FG if x else NA, font=a.f16b)
+            if not x:
+                d.text((40, y + 3), "ENTER で5回はかる" if i == self.sel else "—", fill=SUB if i == self.sel else NA, font=a.f10)
+                continue
+            d.text((40, y + 2), f"{x['ok']}/{x['n']}", fill=ACC if x["ok"] == x["n"] else YEL if x["ok"] else BAD, font=a.f12)
+            for k, x0 in (("to", 100), ("back", 206)):
+                if x[k]:
+                    m, sd, _ = x[k]
+                    t = f"{m:.1f}"
+                    d.text((x0, y), t, fill=snr_color(self.dev, m), font=a.f14)
+                    d.text((x0 + a.f14.getlength(t) + 5, y + 3), f"±{sd:.1f}", fill=SUB, font=a.f10)
+                else:
+                    d.text((x0, y + 3), "—", fill=NA, font=a.f10)
+        t, c = self.verdict()
+        d.line((4, Y0 + 106, LCD_W - 5, Y0 + 106), fill=(34, 40, 52))
+        a.fit(d, (8, Y0 + 110), t, LCD_W - 16, a.f12, c)
+
+
+def budget_look(dev):
+    """(使った秒, 色, 割合)。分からなければ None"""
+    b = dev.budget()
+    if b is None:
+        return None
+    k = b / L.HOUR_SEC
+    return b, BAD if k >= 1 else YEL if k >= 0.8 else ACC, k
+
+
 class CheckView(View):
     help = "O:送信オン/オフ  A:条件に合わせる  ESC:戻る"
 
     def status(self):
         r = self.dev.rules()
+        b = budget_look(self.dev)
+        if r is not None and L.all_ok(r) and b and b[2] >= 0.8:
+            return f"1時間の目安の{b[2] * 100:.0f}%"
         return "読込待ち" if r is None else ("すべて合格" if L.all_ok(r) else f"{sum(not x[1] for x in r)}件 合わない")
 
     def key(self, kind, val):
@@ -818,6 +962,18 @@ class CheckView(View):
         d.text((44, y + 3), "オン" if on else "オフ", fill=BAD if bad else (ACC if on else SUB), font=a.f12)
         a.fit(d, (78, y + 4), f"条件外なのに {v.who} が自分で電波を出します" if bad else
               ("文を送れます" if on else f"受信だけ。{v.who} は電波を出しません"), 230, a.f10, WARN if bad else SUB)
+        b, y = budget_look(v), Y0 + 121                        # 1時間に出した合計。自動の送信や中継も入る
+        d.text((8, y - 1), "1時間", fill=SUB, font=a.f10)
+        x0, x1 = 44, 196
+        d.rounded_rectangle((x0, y + 3, x1, y + 11), 4, fill=(34, 40, 52))
+        if b:
+            w = (x1 - x0) * min(1, b[2])
+            if w >= 1:
+                d.rounded_rectangle((x0, y + 3, x0 + max(w, 8), y + 11), 4, fill=b[1])
+            t = f"{b[0]:.0f}/{L.HOUR_SEC}秒 {b[2] * 100:.0f}%" + (" 起動後" if v.uptime is not None and v.uptime < 3600 else "")
+            a.fit(d, (x1 + 6, y - 1), t, LCD_W - x1 - 8, a.f10, b[1] if b[2] >= 0.8 else FG)
+        else:
+            d.text((x1 + 6, y - 1), "まだ分かりません", fill=NA, font=a.f10)
 
 
 class LinkView(View):
@@ -886,7 +1042,7 @@ class LinkView(View):
 
 class GpsView(View):
     HELP = "↑↓相手 ←→広さ B:登録 V:座標 L:記録 T:試験 TAB:表 ENT:大"
-    HELP2 = "↑↓:相手 B:登録 V:座標 L:記録 T:試験 R:経路 TAB:図 ENT:大"
+    HELP2 = "↑↓:相手 B:登録 V:座標 L:記録 R:経路 A:自動 TAB:図 ENT:大"
     CX, CY, R = 71, 86, 62
 
     def __init__(self, app):
@@ -903,6 +1059,8 @@ class GpsView(View):
         k = self.dev.track
         if self.app.test:
             return f"テスト{self.app.test['tag']} {self.app.test['n']}/{TEST_N}"
+        if self.app.sweep:
+            return ("● " if k.on else "") + self.app.sweep_word()
         return (f"記録できません: {k.err}" if k.err else f"● 記録中 {k.count}件") if k.on else "記録オフ"
 
     def index(self, it):
@@ -914,6 +1072,9 @@ class GpsView(View):
             self.pick = it[max(0, min(len(it) - 1, self.index(it) + (1 if val == "DOWN" else -1)))][0]
         elif val == "ENTER":
             a.toggle_big()
+        elif val in ("a", "A") and it:
+            self.pick = it[self.index(it)][0]
+            a.toggle_sweep(self.pick)
         elif val in ("r", "R") and it:
             self.pick = it[self.index(it)][0]
             a.view = TraceView(a, self.pick, self)
@@ -1071,7 +1232,7 @@ class GpsView(View):
         else:
             d.text((x0, y + 21), "場所不明 (B で登録)" if me else "場所不明", fill=NA, font=a.f10)
         near = n.get("hops") in (0, None) and n.get("rssi")
-        t = f"{n['rssi']}dBm" + (f"  SNR{n['snr']:.0f}" if n.get("snr") is not None else "") + ("  弱い" if weak else "") if near else (
+        t = f"{n['rssi']}dBm" + (f"  余裕{v.snr_left(n['snr']):.0f}dB" if v.snr_left(n.get("snr")) is not None else "") if near else (
             f"{n['hops']}回中継" if n.get("hops") else "まだ直接は聞いていません")
         a.fit(d, (x0, y + 37), t, w, a.f10, col if near else FAINT)
         others = [x for i, x in enumerate(it) if i != cur][:2]   # ほかの相手は1行ずつ
@@ -1192,6 +1353,7 @@ class App:
         self.sel, self.view, self.toast = 0, None, ("", 0)
         self.draft, self.last_ch = he_kana.Input(), 0
         self.test, self.test_no = None, 0
+        self.sweep = None                                        # 経路の自動調べ {"num","tag","n","max","next","at","bad"}
         ln = {} if sim else load_json(CFG + "/link.json", {})
         self.known = [(x[0], x[1]) for x in ln.get("known", []) if isinstance(x, list) and len(x) == 2]
         if ln.get("kind") == "ble" and ln.get("addr") and ln["addr"] not in [x[0] for x in self.known]:
@@ -1290,12 +1452,13 @@ class App:
         v, now = self.dev, time.time()
         st, word, _ = v.state()
         r = v.rules()
+        b = budget_look(v)
         heard = sum(1 for k, n in v.nodes.items() if k != v.my and time.time() - (n.get("heard") or 0) < 7200)
         return [(word, STATE_COL[st]), (f"未読{v.unread}", ACC) if v.unread else (f"{len(v.messages)}件", SUB),
                 ("OK", ACC) if v.tx_block() is None else ("不可", NA), (f"{heard}台", ACC if heard else NA),
-                ("—", NA) if r is None else (("合格", ACC) if L.all_ok(r) else (f"{sum(not x[1] for x in r)}件違う", WARN)),
+                ("—", NA) if r is None else ((f"{b[2] * 100:.0f}%使用", b[1]) if L.all_ok(r) and b and b[2] >= 0.8 else ("合格", ACC) if L.all_ok(r) else (f"{sum(not x[1] for x in r)}件違う", WARN)),
                 (v.link_name.split(" ")[0] if v.link == "接続" else "なし", ACC if v.link == "接続" else NA),
-                ("● 記録", BAD) if v.track.on else (v.gps_state(now)[1].replace("GPS ", ""), STATE_COL[v.gps_state(now)[0]])]
+                ("自動", ACC) if self.sweep else ("● 記録", BAD) if v.track.on else (v.gps_state(now)[1].replace("GPS ", ""), STATE_COL[v.gps_state(now)[0]])]
 
     def draw_home(self):
         v, now = self.dev, time.time()
@@ -1425,6 +1588,8 @@ class App:
         if self.test:
             self.test = None
             return self.say("テスト送信を止めました")
+        if self.sweep:
+            return self.say("経路の自動を止めてからにしてください")
         why = self.dev.tx_block()
         if why:
             return self.say(why, 4)
@@ -1435,12 +1600,72 @@ class App:
             self.test = {"tag": tag, "n": 0, "next": 0.0}
         return None
 
+    def sweep_word(self):
+        q = self.sweep
+        if q["tag"]:
+            return f"{q['tag']} {q['n']}/{q['max']}"
+        return f"自動 {q['n']}回" + ("" if self.dev.here() else " 測位待ち")
+
+    def toggle_sweep(self, num, tag=""):
+        """経路を続けて調べる。tag なし = 歩いて、動くたびに。tag あり = その場で5回"""
+        if self.sweep:
+            self.sweep = None
+            return self.say("自動を止めました")
+        if self.test:
+            return self.say("テスト送信が終わってからにしてください")
+        why = self.dev.tx_block()
+        if why:
+            return self.say(why, 4)
+        name = self.dev.name(num)[:12]
+        if tag:
+            ok = self.ask(f"{tag}: {name} へ{SWEEP_FIX}回はかりますか?", f"約{SWEEP_FIX * (L.TRACE_GAP + 1) / 60:.0f}分。終わるまで動かさないでください",
+                          "相手も電波を出します。どちらも認証に合うアンテナで")
+        else:
+            ok = self.ask(f"歩きながら {name} を調べますか?", f"{SWEEP_MOVE}m 動くごとに電波を出します (最短{SWEEP_SEC}秒、{SWEEP_MAX}回まで)",
+                          "相手も電波を出します。もう一度 A で止まります")
+        if ok:
+            self.sweep = {"num": num, "tag": tag, "n": 0, "max": SWEEP_FIX if tag else SWEEP_MAX, "next": 0.0, "at": None, "bad": 0.0}
+            if not tag and not self.dev.track.on:
+                self.say("GPS の画面で L を押すと、アプリを閉じても残ります", 4)
+        return None
+
+    def sweep_tick(self, now):
+        q, v = self.sweep, self.dev
+        v.trace_tick(now)
+        if not q or now < q["next"] or v.trace_busy(now):
+            return
+        if q["n"] >= q["max"]:                                   # 最後の返事まで待ってから終わる
+            self.sweep = None
+            return self.say(f"{q['tag'] or '自動'}: {q['n']}回 終わりました", 5)
+        if v.over(part=0.8):
+            self.sweep = None
+            return self.say("自動を止めました: 1時間の目安の8割に届きました", 6)
+        why = v.tx_block()
+        if why:                                                  # 一時的な切断は待つ
+            q["bad"] = q["bad"] or now
+            if now - q["bad"] > 180:
+                self.sweep = None
+                self.say(f"自動を止めました: {why}", 6)
+            return
+        q["bad"] = 0.0
+        if not q["tag"]:
+            me = v.here(now)
+            if not me or (q["at"] and G.distance(q["at"], me[0]) < SWEEP_MOVE):
+                return
+            q["at"] = me[0]
+        why = self.mgr.trace(q["num"], q["tag"])
+        if why:
+            self.sweep = None
+            return self.say(f"自動を止めました: {why}", 6)
+        q["n"], q["next"] = q["n"] + 1, now + (0 if q["tag"] else SWEEP_SEC)
+
     def tick(self):
         q, now = self.test, time.time()
+        self.sweep_tick(now)
         if not q or now < q["next"] or now - self.dev.last_send < L.SEND_GAP:
             return
         # 返事を求めない = 自動の送り直しがなく、1つの番号が1回だけ電波に出る
-        why = self.mgr.send_text(f"テスト{q['tag']}{q['n'] + 1}", self.last_ch, want_ack=False)
+        why = self.mgr.send_text(f"テスト{q['tag']}{q['n'] + 1}", self.last_ch, want_ack=False, auto=True)
         if why:
             self.test = None
             self.say(f"テスト送信を止めました: {why}", 5)
@@ -1480,13 +1705,14 @@ class App:
         if self.dev.state()[0] != "ok":
             return self.say("T-Echo とつながっていません")
         if self.ask("T-Echo の電源を切りますか?", "受信も止まります", "入れる時は T-Echo の横のボタンを1回押します"):
-            self.test = None
+            self.test = self.sweep = None
             self.say(self.mgr.power_off() or "電源を切っています…", 6)
         return None
 
     def save_link(self, kind, addr, name=""):
         if kind == "ble":
             self.known = ([(addr, name or addr)] + [x for x in self.known if x[0] != addr])[:4]
+        self.test = self.sweep = None
         self.was_ok = self.alarmed = False                       # 自分でつなぎ替えた時は、切断の音を鳴らさない
         if not self.sim:
             save_json(CFG + "/link.json", {"kind": kind, "addr": addr, "known": self.known})

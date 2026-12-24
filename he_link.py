@@ -32,6 +32,7 @@ ASK_SEC = 15                       # 設定を読んでいる途中で、これ�
 WRITE_SEC = 20                     # Bluetooth の書き込み1回の待ち時間
 OFF_SEC = 40                       # 電源を切る指示から、これだけ待っても返事が続けば失敗とみなす
 SHORT_SEC = 0.4                    # 1回の送信の目安。空き確認が 5ms 未満の方式の上限 (5ms 以上なら 4秒)。T-Echo がどちらかは未確認
+HOUR_SEC = 360                     # 1時間に電波を出してよい合計の目安 (秒)。SHORT_SEC と同じ方式の上限。機器のファームは JP では制限しない
 LBT_DBM = -80                      # 送る直前にこれ以上の電波や雑音があると、T-Echo は空くまで待つ (ファームの定数)
 
 # 送信を許す条件 (機種ごと)。数字の出どころは README の「送信の条件」
@@ -119,8 +120,10 @@ class Device:
         self.last_rf = 0.0
         self.reboots = 0
         self.last_send = self.last_trace = 0.0
+        self.sent = collections.deque(maxlen=200)        # このアプリが頼んだ送信 (時刻, ミリ秒)
+        self.utils = collections.deque(maxlen=1440)      # (時刻, チャンネルの混み具合 %, 自分の送信 %)。1分おきで24時間
         self.marks = collections.deque(maxlen=300)       # 経路を調べた場所の印。形は he_gps.Track.marks と同じ
-        self.traces = collections.deque(maxlen=60)       # 経路を調べた結果。画面用で保存しない
+        self.traces = collections.deque(maxlen=200)      # 経路を調べた結果。画面用で保存しない
         self.alarm = ""
         self.off_req = 0.0                                # 電源を切る指示を出した時刻
         self.powered_off = False
@@ -188,6 +191,19 @@ class Device:
 
     def rules(self):
         return check(self.hw, self.fw, self.lora) if self.ready else None
+
+    def budget(self, now=None):
+        """直近1時間に電波を出した合計 (秒)。機器が測った値 (自動の送信や中継も込み) に、その後アプリが頼んだ分を足す。
+        分からなければ None"""
+        now = now or time.time()
+        if self.air_util is None or not self.metrics_at:
+            return None
+        return self.air_util / 100 * 3600 + sum(ms for t, ms in self.sent if t > self.metrics_at and now - t < 3600) / 1000
+
+    def over(self, ms=0.0, part=1.0):
+        """あと ms を出すと、1時間の目安の part 倍を超えるか"""
+        b = self.budget()
+        return b is not None and b + ms / 1000 > HOUR_SEC * part
 
     def tx_block(self):
         """送れない理由。送ってよければ None"""
@@ -270,6 +286,8 @@ class Device:
                 self.reboots, self.last_rf, self.alarm = 0, 0.0, ""
                 self.beats.clear()
                 self.noises.clear()
+                self.utils.clear()
+                self.sent.clear()
                 self.trail = G.Trail()
             self.batt.use(self.my, now)
 
@@ -372,7 +390,9 @@ class Device:
 
     def _trace_end(self, tr, state, now):
         tr["state"], tr["ms"] = state, int((now - tr["t"]) * 1000)
-        self.track.trace(now, tr["to"], self.name(tr["to"]), tr)
+        for m in [m for m in self.marks if m[0] == tr["t"] and m[1] == tr["to"]]:      # 「応答なし」の後に遅れて返事が来た: 置きかえる
+            self.marks.remove(m)
+        self.track.trace(tr["t"], tr["to"], self.name(tr["to"]), tr)
         if tr["me"]:
             self.marks.append((tr["t"], tr["to"], tr["me"], min((x for x in tr["sf"] + tr["sb"] if x is not None), default=None), state == "ok"))
 
@@ -384,6 +404,10 @@ class Device:
                 if tr["state"] == "wait" and now - tr["t"] > TRACE_WAIT:
                     tr["why"] = "返事がありません"
                     self._trace_end(tr, "ng", now)
+
+    def trace_busy(self, now):
+        """次の経路調べをまだ出せない (返事待ち、または間隔が足りない)"""
+        return any(x["state"] == "wait" for x in self.traces) or now - self.last_trace < TRACE_GAP or now - self.last_send < SEND_GAP
 
     def snr_left(self, snr):
         """受信できる限界までの余裕 (dB)"""
@@ -406,6 +430,8 @@ class Device:
         self.uptime = up if up is not None else self.uptime
         self.ch_util, self.air_util = P.f32(m.get(3)), P.f32(m.get(4))
         self.metrics_at = at
+        if live and self.ch_util is not None and self.air_util is not None:
+            self.utils.append((at, self.ch_util, self.air_util))
         if live and self.volt:
             self.batt.add(at, self.level, self.volt)
         low = self.level is not None and 0 < self.level <= 20
@@ -823,7 +849,7 @@ class Manager(threading.Thread):
         self.kick.set()
 
     # ---- 操作
-    def send_text(self, txt, ch=0, want_ack=True):
+    def send_text(self, txt, ch=0, want_ack=True, auto=False):
         """送る。送れない時は理由を返す (成功は None)"""
         d = self.dev
         raw = txt.encode()
@@ -835,12 +861,16 @@ class Manager(threading.Thread):
             why = d.tx_block()
             if why:
                 return why
-            if d.airtime(len(raw)) >= 4000:
+            ms = d.airtime(len(raw))
+            if ms >= 4000:
                 return "1回4秒を超えます"
+            if auto and d.over(ms):                           # 手で書いた文は、知らせるだけで止めない
+                return f"1時間の送信が目安の{HOUR_SEC}秒に届きます"
             now = time.time()
             if now - d.last_send < SEND_GAP:
                 return "少し間をあけてください"
             d.last_send = now
+            d.sent.append((now, ms))
             pid = random.randint(1, 0xFFFFFFFE)
             d.messages.append({"dir": "out", "t": now, "id": pid, "ch": ch, "text": txt, "state": "sending", "why": ""})
             d.rev += 1
@@ -848,7 +878,7 @@ class Manager(threading.Thread):
             self.out.put((0, P.packet(P.BROADCAST, P.PORT_TEXT, raw, pid, ch, want_ack=want_ack, hop_limit=d.lora.hop_limit)))
         return None
 
-    def trace(self, num):
+    def trace(self, num, tag=""):
         """相手までの経路と、行き帰りの強さを調べる。電波を出す。できない時は理由を返す"""
         d = self.dev
         with d.lock:
@@ -862,9 +892,13 @@ class Manager(threading.Thread):
                 return f"あと{TRACE_GAP - (now - d.last_trace):.0f}秒あけてください (機器の制限)"
             if now - d.last_send < SEND_GAP:
                 return "少し間をあけてください"
+            ms = P.airtime_ms(P.on_air_bytes(0, False), d.lora.bw, d.lora.sf, d.lora.cr)
+            if d.over(ms):
+                return f"1時間の送信が目安の{HOUR_SEC}秒に届きます"
+            d.sent.append((now, ms))
             d.last_send = d.last_trace = now
             pid, me, sp = random.randint(1, 0xFFFFFFFE), d.here(now), d.spot(num)
-            d.traces.append({"t": now, "id": pid, "to": num, "state": "wait", "why": "", "fwd": [], "sf": [], "back": [], "sb": [],
+            d.traces.append({"t": now, "id": pid, "to": num, "state": "wait", "tag": tag, "why": "", "fwd": [], "sf": [], "back": [], "sb": [],
                              "me": me[0] if me else None, "dist": G.distance(me[0], sp[0]) if me and sp else None})
             self.out.put((0, P.packet(num, P.PORT_TRACE, b"", pid, d.nodes.get(num, {}).get("ch", 0), want_response=True,
                                       hop_limit=d.lora.hop_limit)))

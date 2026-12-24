@@ -82,10 +82,11 @@ class Track:
         """経路を調べた結果。行きと帰りの強さを、その時いた場所と一緒に"""
         me, sf, sb = tr.get("me"), tr["sf"], tr["sb"]
         show = (lambda x: "/".join("?" if v is None else f"{v:.2f}" for v in x))
-        self._write("trace", ["ts", "time", "node", "name", "ok", "hops_to", "snr_to", "hops_back", "snr_back", "ms", "lat", "lon", "dist"],
+        self._write("trace", ["ts", "time", "node", "name", "ok", "hops_to", "snr_to", "hops_back", "snr_back", "ms", "lat", "lon", "dist", "label"],
                     [int(now * 1000), time.strftime("%H:%M:%S", time.localtime(now)), f"!{num:08x}", name, 1 if tr["state"] == "ok" else 0,
                      len(tr["fwd"]), show(sf), len(tr["back"]), show(sb), tr.get("ms") or "",
-                     f"{me[0]:.7f}" if me else "", f"{me[1]:.7f}" if me else "", f"{tr['dist']:.1f}" if tr.get("dist") is not None else ""])
+                     f"{me[0]:.7f}" if me else "", f"{me[1]:.7f}" if me else "", f"{tr['dist']:.1f}" if tr.get("dist") is not None else "",
+                     tr.get("tag", "")])
 
     def marks(self, limit=300):
         """前に記録した経路の結果から、地図の印 [(時刻, 相手, 場所, 一番弱い SNR か None, 届いたか)] を古い順に"""
@@ -107,7 +108,7 @@ class Track:
                         continue
             except (OSError, UnicodeError, csv.Error):
                 continue
-            out = rows + out
+            out = list({(x[0], x[1]): x for x in rows}.values()) + out      # 同じ1回の行は後の方を使う (遅れて届いた返事)
             if len(out) >= limit:
                 break
         return out[-limit:]
